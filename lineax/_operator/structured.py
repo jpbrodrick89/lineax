@@ -32,7 +32,6 @@ from jaxtyping import (
 from .._custom_types import sentinel
 from .._misc import (
     cyclic_reverse,
-    default_floating_dtype,
     inexact_asarray,
     strip_weak_dtype,
 )
@@ -42,46 +41,26 @@ from .base import (
     diagonal,
     first_column,
     FlatPyTree,
+    has_matching_structures,
+    has_real_dtype,
     has_unit_diagonal,
+    in_dtype,
     inexact_structure,
     is_circulant,
     is_diagonal,
+    is_hermitian,
     is_lower_triangular,
-    is_negative_semidefinite,
+    is_materialised,
+    is_partial_isometry,
     is_positive_semidefinite,
     is_symmetric,
     is_tridiagonal,
     is_upper_triangular,
     linearise,
     materialise,
+    rank_range,
     tridiagonal,
 )
-
-
-def _has_real_dtype(operator) -> bool:
-    """Check if all dtypes in an operator's structure are real (not complex)."""
-    leaves = jtu.tree_leaves((operator.in_structure(), operator.out_structure()))
-    dtype = jnp.result_type(*leaves)
-    if jnp.issubdtype(dtype, jnp.complexfloating):
-        return False
-    elif jnp.issubdtype(dtype, jnp.floating):
-        return True
-    else:
-        assert False, (
-            "Only `jnp.floating` and `jnp.complexfloating` dtypes are understood."
-        )
-
-
-def _identity_dtype(operator) -> jnp.dtype:
-    """The dtype of an `IdentityLinearOperator`'s entries, as promoted across its
-    input structure.
-    """
-    leaves = jtu.tree_leaves(operator.in_structure())
-    with jax.numpy_dtype_promotion("standard"):
-        if len(leaves) == 0:
-            return default_floating_dtype()
-        else:
-            return jnp.result_type(*leaves)
 
 
 # `structure` must be static as with `JacobianLinearOperator`
@@ -150,7 +129,7 @@ class IdentityLinearOperator(AbstractLinearOperator):
             return jtu.tree_unflatten(treedef, shaped)
 
     def as_matrix(self):
-        return jnp.eye(self.in_size(), dtype=_identity_dtype(self))
+        return jnp.eye(self.in_size(), dtype=in_dtype(self))
 
     def transpose(self):
         return IdentityLinearOperator(self.out_structure(), self.in_structure())
@@ -209,14 +188,14 @@ class TridiagonalLinearOperator(AbstractLinearOperator):
     """
 
     diagonal: Inexact[Array, " size"]
-    lower_diagonal: Inexact[Array, " size-1"]
-    upper_diagonal: Inexact[Array, " size-1"]
+    lower_diagonal: Inexact[Array, " max(size-1,0)"]
+    upper_diagonal: Inexact[Array, " max(size-1,0)"]
 
     def __init__(
         self,
         diagonal: Inexact[Array, " size"],
-        lower_diagonal: Inexact[Array, " size-1"],
-        upper_diagonal: Inexact[Array, " size-1"],
+        lower_diagonal: Inexact[Array, " max(size-1,0)"],
+        upper_diagonal: Inexact[Array, " max(size-1,0)"],
     ):
         """**Arguments:**
 
@@ -227,15 +206,16 @@ class TridiagonalLinearOperator(AbstractLinearOperator):
             matrix.
 
         If `diagonal` has shape `(a,)` then `lower_diagonal` and `upper_diagonal` should
-        both have shape `(a - 1,)`.
+        both have shape `(a - 1,)` (or `(0,)` if `a` is zero).
         """
         self.diagonal = inexact_asarray(diagonal)
         self.lower_diagonal = inexact_asarray(lower_diagonal)
         self.upper_diagonal = inexact_asarray(upper_diagonal)
         (size,) = self.diagonal.shape
-        if self.lower_diagonal.shape != (size - 1,):
+        off_size = max(size - 1, 0)
+        if self.lower_diagonal.shape != (off_size,):
             raise ValueError("lower_diagonal and diagonal do not have consistent size")
-        if self.upper_diagonal.shape != (size - 1,):
+        if self.upper_diagonal.shape != (off_size,):
             raise ValueError("upper_diagonal and diagonal do not have consistent size")
 
     def mv(self, vector):
@@ -287,6 +267,9 @@ class CirculantLinearOperator(AbstractLinearOperator):
             raise ValueError("Circulant must have exactly 1 dimension.")
 
     def mv(self, vector):
+        (size,) = self.column.shape
+        if size == 0:
+            return self.column * vector
         if jnp.issubdtype(self.column.dtype, jnp.complexfloating):
             eigenvalues = jnp.fft.fft(self.column)
             fft_vector = jnp.fft.fft(vector)
@@ -294,7 +277,6 @@ class CirculantLinearOperator(AbstractLinearOperator):
         else:
             eigenvalues = jnp.fft.rfft(self.column)
             fft_vector = jnp.fft.rfft(vector)
-            (size,) = self.column.shape
             result = jnp.fft.irfft(eigenvalues * fft_vector, n=size)
         return result
 
@@ -322,9 +304,18 @@ for transform in (linearise, materialise):
         return operator
 
 
+@is_materialised.register(IdentityLinearOperator)
+@is_materialised.register(DiagonalLinearOperator)
+@is_materialised.register(TridiagonalLinearOperator)
+@is_materialised.register(CirculantLinearOperator)
+def _(operator):
+    # Building the dense matrix from the stored entries costs no `mv`s.
+    return True
+
+
 @diagonal.register(IdentityLinearOperator)
 def _(operator):
-    return jnp.ones(operator.in_size(), dtype=_identity_dtype(operator))
+    return jnp.ones(operator.in_size(), dtype=in_dtype(operator))
 
 
 @diagonal.register(DiagonalLinearOperator)
@@ -340,23 +331,25 @@ def _(operator):
 
 @diagonal.register(CirculantLinearOperator)
 def _(operator):
+    if operator.column.size == 0:
+        return operator.column
     return jnp.full_like(operator.column, operator.column[0])
 
 
 @tridiagonal.register(IdentityLinearOperator)
 def _(operator):
     size = operator.in_size()
-    dtype = _identity_dtype(operator)
+    dtype = in_dtype(operator)
     main_diagonal = jnp.ones(size, dtype=dtype)
-    off_diagonal = jnp.zeros(size - 1, dtype=dtype)
+    off_diagonal = jnp.zeros(max(size - 1, 0), dtype=dtype)
     return main_diagonal, off_diagonal, off_diagonal
 
 
 @tridiagonal.register(DiagonalLinearOperator)
 def _(operator):
     diag = diagonal(operator)
-    upper_diag = jnp.zeros(diag.size - 1)
-    lower_diag = jnp.zeros(diag.size - 1)
+    upper_diag = jnp.zeros(max(diag.size - 1, 0), dtype=diag.dtype)
+    lower_diag = jnp.zeros(max(diag.size - 1, 0), dtype=diag.dtype)
     return diag, lower_diag, upper_diag
 
 
@@ -368,7 +361,7 @@ def _(operator):
 @tridiagonal.register(CirculantLinearOperator)
 def _(operator):
     diag = diagonal(operator)
-    if diag.size == 1:
+    if diag.size <= 1:
         upper_diag = jnp.array([], dtype=diag.dtype)
         lower_diag = jnp.array([], dtype=diag.dtype)
     else:
@@ -383,8 +376,9 @@ def _(operator):
 
 
 @is_symmetric.register(IdentityLinearOperator)
+@is_hermitian.register(IdentityLinearOperator)
 def _(operator):
-    return eqx.tree_equal(operator.in_structure(), operator.out_structure()) is True
+    return has_matching_structures(operator)
 
 
 @is_symmetric.register(DiagonalLinearOperator)
@@ -392,22 +386,15 @@ def _(operator):
     return True
 
 
-@is_symmetric.register(TridiagonalLinearOperator)
-@is_symmetric.register(CirculantLinearOperator)
+@is_hermitian.register(DiagonalLinearOperator)
 def _(operator):
-    return False
+    return has_real_dtype(operator)
 
 
 @is_diagonal.register(IdentityLinearOperator)
 @is_diagonal.register(DiagonalLinearOperator)
 def _(operator):
     return True
-
-
-@is_diagonal.register(TridiagonalLinearOperator)
-@is_diagonal.register(CirculantLinearOperator)
-def _(operator):
-    return operator.in_size() == 1
 
 
 for check in (is_lower_triangular, is_upper_triangular):
@@ -417,14 +404,8 @@ for check in (is_lower_triangular, is_upper_triangular):
     def _(operator):
         return True
 
-    @check.register(TridiagonalLinearOperator)  # pyright: ignore
-    @check.register(CirculantLinearOperator)  # pyright: ignore
-    def _(operator):
-        return False
 
-
-@is_tridiagonal.register(IdentityLinearOperator)
-@is_tridiagonal.register(DiagonalLinearOperator)
+# (Identity and Diagonal are tridiagonal via the default, as diagonal operators.)
 @is_tridiagonal.register(TridiagonalLinearOperator)
 def _(operator):
     return True
@@ -461,23 +442,26 @@ def _(operator):
 
 @is_positive_semidefinite.register(IdentityLinearOperator)
 def _(operator):
-    return eqx.tree_equal(operator.in_structure(), operator.out_structure()) is True
+    return has_matching_structures(operator)
 
 
-@is_negative_semidefinite.register(IdentityLinearOperator)
+# The identity is a bijection (its input and output sizes always agree), so it is
+# always full rank.
+@rank_range.register(IdentityLinearOperator)
 def _(operator):
-    return False
+    return operator.in_size(), operator.in_size()
 
 
-# TODO: refine these. For now we conservatively report Diagonal, Tridiagonal and
-# Circulant operators as not having unit diagonal and as not being (semi)definite.
-for check in (has_unit_diagonal, is_positive_semidefinite, is_negative_semidefinite):
+# Unlike `is_positive_semidefinite`, this does not need matching structures: the
+# identity preserves norms however its input and output are laid out.
+@is_partial_isometry.register(IdentityLinearOperator)
+def _(operator):
+    return True
 
-    @check.register(DiagonalLinearOperator)
-    @check.register(TridiagonalLinearOperator)
-    @check.register(CirculantLinearOperator)
-    def _(operator):
-        return False
+
+# Not registered, so `False` via the defaults: symmetry, Hermitian-ness, triangularity,
+# unit diagonal and (semi)definiteness of Tridiagonal and Circulant operators, and unit
+# diagonal and (semi)definiteness of Diagonal operators.
 
 
 @conj.register(IdentityLinearOperator)

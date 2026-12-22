@@ -20,17 +20,18 @@ from .._operator import (
     AbstractLinearOperator,
     is_circulant,
     is_diagonal,
+    is_hermitian,
     is_lower_triangular,
-    is_negative_semidefinite,
-    is_positive_semidefinite,
+    is_semidefinite,
     is_tridiagonal,
     is_upper_triangular,
 )
 from .._solution import RESULTS
-from .base import AbstractLinearSolver
+from .base import AbstractDirectLinearSolver
 from .cholesky import Cholesky
 from .circulant import Circulant
 from .diagonal import Diagonal
+from .hevd import HEVD
 from .lu import LU
 from .qr import QR
 from .svd import SVD
@@ -38,10 +39,10 @@ from .triangular import Triangular
 from .tridiagonal import Tridiagonal
 
 
-_AutoLinearSolverState: TypeAlias = tuple[AbstractLinearSolver, Any]
+_AutoLinearSolverState: TypeAlias = tuple[AbstractDirectLinearSolver, Any]
 
 
-class AutoLinearSolver(AbstractLinearSolver[_AutoLinearSolverState]):
+class AutoLinearSolver(AbstractDirectLinearSolver[_AutoLinearSolverState]):
     """Automatically determines a good linear solver based on the structure of the
     operator.
 
@@ -54,35 +55,38 @@ class AutoLinearSolver(AbstractLinearSolver[_AutoLinearSolverState]):
             [`lineax.Cholesky`][].
         - Else use [`lineax.LU`][].
 
-    This is a good choice if you want to be certain that an error is raised for
-    ill-posed systems.
+    This is for square operators of full rank, i.e. nonsingular ones. An error is raised
+    if the operator is not square.
+
+    - If `well_posed=None`:
+        - If the operator is non-square, then use [`lineax.QR`][].
+        - Else use the same solver as `well_posed=True`.
+
+    This is for operators of full rank, whether or not they are square.
 
     - If `well_posed=False`:
         - If the operator is diagonal, then use [`lineax.Diagonal`][].
         - If the operator is circulant, then use [`lineax.Circulant`][].
+        - If the operator is Hermitian, then use [`lineax.HEVD`][].
         - Else use [`lineax.SVD`][].
 
-    This is a good choice if you want to be certain that you can handle ill-posed
-    systems.
+    This is for any operator, including rank-deficient ones, for which it uses the
+    pseudoinverse. It is usually the most expensive choice.
 
-    - If `well_posed=None`:
-        - If the operator is non-square, then use [`lineax.QR`][].
-        - If the operator is diagonal, then use [`lineax.Diagonal`][].
-        - If the operator is tridiagonal, then use [`lineax.Tridiagonal`][].
-        - If the operator is circulant, then use [`lineax.Circulant`][].
-        - If the operator is triangular, then use [`lineax.Triangular`][].
-        - If the matrix is positive or negative (semi-)definite, then use
-            [`lineax.Cholesky`][].
-        - Else, use [`lineax.LU`][].
-
-    This is a good choice if your primary concern is computational efficiency. It will
-    handle ill-posed systems as long as it is not computationally expensive to do so.
+    With `well_posed=True` and `well_posed=None`, a rank-deficient operator usually
+    results in an error, but this is not guaranteed: due to floating point error, it may
+    instead silently give an incorrect solution. Use `well_posed=False` if the operator
+    may be rank-deficient.
     """
 
     well_posed: bool | None
 
-    def _select_solver(self, operator: AbstractLinearOperator) -> AbstractLinearSolver:
-        if self.well_posed is True:
+    def _select_solver(
+        self, operator: AbstractLinearOperator
+    ) -> AbstractDirectLinearSolver:
+        if self.well_posed is None and operator.in_size() != operator.out_size():
+            solver = QR()
+        elif self.well_posed is True or self.well_posed is None:
             if operator.in_size() != operator.out_size():
                 raise ValueError(
                     "Cannot use `AutoLinearSolver(well_posed=True)` with a non-square "
@@ -99,9 +103,7 @@ class AutoLinearSolver(AbstractLinearSolver[_AutoLinearSolverState]):
                 solver = Circulant(well_posed=True)
             elif is_lower_triangular(operator) or is_upper_triangular(operator):
                 solver = Triangular()
-            elif is_positive_semidefinite(operator) or is_negative_semidefinite(
-                operator
-            ):
+            elif is_semidefinite(operator):
                 solver = Cholesky()
             else:
                 solver = LU()
@@ -109,32 +111,23 @@ class AutoLinearSolver(AbstractLinearSolver[_AutoLinearSolverState]):
             if is_diagonal(operator):
                 solver = Diagonal()
             elif is_circulant(operator):
+                # An FFT-based solve is cheaper than any dense decomposition, so this
+                # takes priority over the Hermitian case below.
                 solver = Circulant()
+            elif is_hermitian(operator):
+                # A Hermitian eigendecomposition is cheaper than a general SVD, and
+                # handles ill-posed Hermitian systems via the same pseudoinverse.
+                solver = HEVD()
             else:
                 # TODO: use rank-revealing QR instead.
                 solver = SVD()
-        elif self.well_posed is None:
-            if operator.in_size() != operator.out_size():
-                solver = QR()
-            elif is_diagonal(operator):
-                solver = Diagonal()
-            elif is_tridiagonal(operator):
-                solver = Tridiagonal()
-            elif is_circulant(operator):
-                solver = Circulant()
-            elif is_lower_triangular(operator) or is_upper_triangular(operator):
-                solver = Triangular()
-            elif is_positive_semidefinite(operator) or is_negative_semidefinite(
-                operator
-            ):
-                solver = Cholesky()
-            else:
-                solver = LU()
         else:
             raise ValueError(f"Invalid value `well_posed={self.well_posed}`.")
         return solver
 
-    def select_solver(self, operator: AbstractLinearOperator) -> AbstractLinearSolver:
+    def select_solver(
+        self, operator: AbstractLinearOperator
+    ) -> AbstractDirectLinearSolver:
         """Check which solver that [`lineax.AutoLinearSolver`][] will dispatch to.
 
         **Arguments:**
@@ -173,11 +166,19 @@ class AutoLinearSolver(AbstractLinearSolver[_AutoLinearSolverState]):
         conj_state = (solver, conj_state)
         return conj_state, conj_options
 
+    def slogdet(
+        self, state: _AutoLinearSolverState, options: dict[str, Any]
+    ) -> tuple[Array, Array]:
+        solver, inner_state = state
+        return solver.slogdet(inner_state, options)
+
     def assume_full_rank(self):
         return self.well_posed is not False
 
 
 AutoLinearSolver.__init__.__doc__ = """**Arguments:**
 
-- `well_posed`: whether to only handle well-posed systems or not, as discussed above.
+- `well_posed`: `True` for square operators of full rank, `None` for operators of full
+    rank and any shape, or `False` for operators of any rank and shape, as discussed
+    above.
 """

@@ -101,8 +101,10 @@ nav:
         - 'examples/no_materialisation.ipynb'
         - 'examples/operators.ipynb'
         - 'examples/complex_solve.ipynb'
+        - 'examples/gaussian_process.ipynb'
     - API:
         - 'api/linear_solve.md'
+        - 'api/determinant.md'
         - 'api/solvers.md'
         - 'api/operators.md'
         - 'api/tags.md'

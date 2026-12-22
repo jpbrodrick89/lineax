@@ -22,7 +22,7 @@ Typically: create a full matrix, with the {lower, upper} part containing your va
 
 This is the most efficient way to store a triangular matrix in JAX's ndarray-based programming model.
 
-## What about other operations from linear algebra? (Determinants, eigenvalues, etc.)
+## What about other operations from linear algebra? (Eigenvalues, matrix exponentials, etc.)
 
 See [`jax.numpy.linalg`](https://jax.readthedocs.io/en/latest/jax.numpy.html#module-jax.numpy.linalg) and [`jax.scipy.linalg`](https://jax.readthedocs.io/en/latest/jax.scipy.html#module-jax.scipy.linalg).
 
@@ -35,3 +35,13 @@ multi_linear_solve = eqx.filter_vmap(lx.linear_solve, in_axes=(None, 1))
 #  or    
 multi_linear_solve = jax.vmap(lx.linear_solve, in_axes=(None, 1))
 ```
+
+## How do I compute a Gaussian log-likelihood (e.g. the log marginal likelihood of a Gaussian process)?
+
+For a covariance operator `op` (e.g. tagged with [`lineax.positive_semidefinite_tag`][]) and a vector `y`:
+
+```python
+-0.5 * (lx.inv_quad(op, y) + lx.slogdet(op)[1] + y.size * jnp.log(2 * jnp.pi))
+```
+
+Under `jax.jit`, the factorisation is computed once and shared between both terms.

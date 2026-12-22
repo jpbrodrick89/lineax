@@ -99,9 +99,11 @@ def complex_to_real_dtype(dtype):
 
 def strip_weak_dtype(tree: PyTree) -> PyTree:
     return jtu.tree_map(
-        lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding)
-        if type(x) is jax.ShapeDtypeStruct
-        else x,
+        lambda x: (
+            jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding)
+            if type(x) is jax.ShapeDtypeStruct
+            else x
+        ),
         tree,
     )
 
@@ -110,3 +112,75 @@ def structure_equal(x, y) -> bool:
     x = strip_weak_dtype(jax.eval_shape(lambda: x))
     y = strip_weak_dtype(jax.eval_shape(lambda: y))
     return eqx.tree_equal(x, y) is True
+
+
+def _leaf_name(path) -> str:
+    key = jtu.keystr(path)
+    return f"leaf `{key}`" if key else "the leaf"
+
+
+def num_columns(tree: PyTree, structure: PyTree) -> int | None:
+    """Whether `tree` is one vector or a "matrix" of vectors, with respect to
+    `structure` (e.g. `operator.in_structure()`).
+
+    A matrix of vectors is a pytree with the structure of a vector, plus one trailing
+    axis on every leaf, of the same size `k` on all leaves.
+
+    Returns `None` if `tree` has the tree structure and leaf shapes of `structure` (it
+    is one vector, including when `structure` has no leaves), or `k` if it is a matrix
+    of `k` vectors. Otherwise raises a `ValueError` saying why it is neither.
+    """
+    leaves, treedef = jax.tree.flatten(tree)
+    struct_leaves, struct_treedef = jax.tree.flatten_with_path(structure)
+    if treedef != struct_treedef:
+        raise ValueError(
+            f"Expected the tree structure {struct_treedef}, but got {treedef}."
+        )
+    columns = {}
+    for (path, struct_leaf), leaf in zip(struct_leaves, leaves):
+        shape, expected = jnp.shape(leaf), tuple(struct_leaf.shape)
+        name = _leaf_name(path)
+        capitalised = name[0].upper() + name[1:]
+        if shape == expected:
+            columns[name] = None
+        elif shape[:-1] == expected and len(shape) == len(expected) + 1:
+            columns[name] = shape[-1]
+        else:
+            raise ValueError(
+                f"{capitalised} has shape {shape}, but expected either {expected} "
+                f"(one vector) or {expected} plus one trailing axis (a matrix of "
+                "vectors)."
+            )
+    if all(k is None for k in columns.values()):
+        return None
+    if any(k is None for k in columns.values()):
+        with_axis = [name for name, k in columns.items() if k is not None]
+        without_axis = [name for name, k in columns.items() if k is None]
+        raise ValueError(
+            "Some leaves have one extra trailing axis and others do not, so this is "
+            "neither one vector nor a matrix of vectors. "
+            f"With the axis: {', '.join(with_axis)}. "
+            f"Without: {', '.join(without_axis)}."
+        )
+    sizes = set(columns.values())
+    if len(sizes) > 1:
+        listing = ", ".join(f"{name}: {k}" for name, k in columns.items())
+        raise ValueError(
+            "Every leaf has one extra trailing axis, but they have different sizes, "
+            f"so the number of columns is ambiguous: {listing}."
+        )
+    return sizes.pop()
+
+
+def unit_phase(x: Array) -> Array:
+    """`x / |x|`: the `sign` convention of `numpy.linalg.slogdet`, and zero at zero.
+
+    Prefer this to `jnp.sign` anywhere the result may be differentiated. `jnp.sign`
+    reports a zero tangent, which is correct for real inputs (it is piecewise constant)
+    but wrong for complex ones, where the phase varies smoothly.
+    """
+    if jnp.iscomplexobj(x):
+        abs_x = jnp.abs(x)
+        safe = jnp.where(abs_x == 0, 1, abs_x).astype(x.dtype)
+        return jnp.where(abs_x == 0, 0, x / safe)
+    return jnp.sign(x)
