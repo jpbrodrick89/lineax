@@ -128,19 +128,6 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         if has_scale:
             b_norm = self.norm(vector)
             b_scale = self.atol + self.rtol * b_norm
-            # Inner (preconditioned) convergence tolerance used to allow early exit
-            # *within* a restart cycle -- distinct from the outer `b_scale`, since the
-            # Arnoldi process runs on preconditioned residuals. Mirrors the `ptol`
-            # used by `scipy.sparse.linalg.gmres` / `jax.scipy.sparse.linalg.gmres`.
-            Mb_norm = self.norm(preconditioner.mv(vector))
-            ptol = Mb_norm * jnp.minimum(
-                1.0, jnp.where(b_norm > 0, b_scale / b_norm, 1.0)
-            )
-        else:
-            # No tolerance was specified, so there is no meaningful notion of "early":
-            # always run each restart cycle out to `restart` steps (or breakdown), as
-            # before.
-            ptol = -jnp.inf
         leaves, _ = jtu.tree_flatten(vector)
         size = sum(leaf.size for leaf in leaves)
         if self.max_steps is None:
@@ -167,8 +154,31 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             else:
                 return True
 
+        def inner_rtol(r, max_rtol):
+            # How far a restart cycle must reduce the *preconditioned* residual before
+            # it may exit early.
+            #
+            # The Arnoldi process only sees the preconditioned residual, whilst
+            # `not_converged` checks the original one, and an ill-conditioned
+            # preconditioner can make one small without the other. So we ask for the
+            # relative reduction that the original residual still needs, capped by
+            # `max_rtol`, which is tightened whenever early exit turns out to have been
+            # premature. A fixed tolerance would instead allow a cycle to exit without
+            # taking any steps, so that every later cycle did the same. Mirrors
+            # `scipy.sparse.linalg.gmres`.
+            if has_scale:
+                r_norm = self.norm(r)
+                safe_r_norm = jnp.where(r_norm > 0, r_norm, 1)
+                ratio = jnp.where(r_norm > 0, b_scale / safe_r_norm, 1)  # pyright: ignore
+                return jnp.minimum(max_rtol, ratio)
+            else:
+                # No tolerance was specified, so there is no meaningful notion of
+                # "early": always run each restart cycle out to `restart` steps (or
+                # breakdown).
+                return -jnp.inf
+
         def cond_fun(carry):
-            y, r, _, deferred_breakdown, diff, _, step, stagnation_counter = carry
+            y, r, _, deferred_breakdown, diff, _, step, stagnation_counter, _ = carry
             # NOTE: we defer ending due to breakdown by one loop! This is nonstandard,
             # but lets us use a cauchy-like condition in the convergence criteria.
             # If we do not defer breakdown, breakdown may detect convergence when
@@ -186,9 +196,32 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
 
         def body_fun(carry):
             # `breakdown` -> `deferred_breakdown` and `deferred_breakdown` -> `_`
-            y, r, deferred_breakdown, _, diff, r_min, step, stagnation_counter = carry
-            y_new, r_new, breakdown, diff_new = self._gmres_compute(
-                operator, vector, y, r, restart, preconditioner, step == 0, ptol
+            (
+                y,
+                r,
+                deferred_breakdown,
+                _,
+                diff,
+                r_min,
+                step,
+                stagnation_counter,
+                max_rtol,
+            ) = carry
+            y_new, r_new, breakdown, diff_new, early_exit = self._gmres_compute(
+                operator,
+                vector,
+                y,
+                r,
+                restart,
+                preconditioner,
+                step == 0,
+                inner_rtol(r, max_rtol),
+            )
+            # Constants copied from SciPy.
+            max_rtol = jnp.where(
+                early_exit,
+                jnp.maximum(jnp.finfo(max_rtol.dtype).eps, 0.25 * max_rtol),
+                jnp.minimum(1, 1.5 * max_rtol),
             )
 
             #
@@ -214,6 +247,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 r_min,
                 step + 1,
                 stagnation_counter,
+                max_rtol,
             )
 
         # Initialise the residual r0 to the dummy value of all 0s. This means
@@ -229,6 +263,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             jnp.inf,  # r_min
             0,  # steps
             jnp.array(0),  # stagnation counter
+            jnp.ones_like(self.norm(r0)),  # max_rtol
         )
         (
             solution,
@@ -239,6 +274,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             _,
             num_steps,
             stagnation_counter,
+            _,  # max_rtol
         ) = lax.while_loop(cond_fun, body_fun, init_carry)
 
         max_steps_reached = num_steps == max_steps
@@ -281,7 +317,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         return solution, result, stats
 
     def _gmres_compute(
-        self, operator, vector, y, r, restart, preconditioner, first_pass, ptol
+        self, operator, vector, y, r, restart, preconditioner, first_pass, rtol
     ):
         #
         # internal function for computing the bulk of the gmres. We seperate this out
@@ -327,6 +363,8 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             beta_vec_init = (
                 jnp.zeros((restart + 1,), dtype=dtype).at[0].set(r_norm.astype(dtype))
             )
+
+            ptol = rtol * r_norm
 
             def cond_fun(carry):
                 _, _, _, _, err, breakdown, step = carry
@@ -377,7 +415,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 initial_breakdown,
                 0,
             )
-            basis, coeff_mat, _, beta_vec, _, breakdown, steps = eqxi.while_loop(
+            basis, coeff_mat, _, beta_vec, err, breakdown, steps = eqxi.while_loop(
                 cond_fun, body_fun, init_carry, kind="lax", buffers=buffers
             )
             # The rotation that eliminates each new subdiagonal entry deposits the
@@ -407,16 +445,18 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 basis,
             )
             y_new = (y**ω + diff**ω).ω
-            return y_new, diff, breakdown
+            return y_new, diff, breakdown, err <= ptol
 
         def first_gmres(y):
-            return y, ω(y).call(lambda x: jnp.full_like(x, jnp.inf)).ω, False
+            return y, ω(y).call(lambda x: jnp.full_like(x, jnp.inf)).ω, False, False
 
         first_pass = eqxi.unvmap_any(first_pass)
-        y_new, diff, breakdown = lax.cond(first_pass, first_gmres, main_gmres, y)
+        y_new, diff, breakdown, early_exit = lax.cond(
+            first_pass, first_gmres, main_gmres, y
+        )
         r_new = (vector**ω - operator.mv(y_new) ** ω).ω
 
-        return y_new, r_new, breakdown, diff
+        return y_new, r_new, breakdown, diff, early_exit
 
     def _arnoldi_gram_schmidt(
         self,
