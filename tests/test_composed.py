@@ -335,3 +335,22 @@ def test_pytree_and_vmap(getkey):
 
     expected = jax.vmap(lambda a: jnp.linalg.solve(a, vector))(matrices)
     assert tree_allclose(jax.vmap(solve)(matrices), expected)
+
+
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+@pytest.mark.parametrize("well_posed", (None, False))
+def test_slogdet_semidefinite_sign(well_posed, dtype, getkey):
+    # The sign is known even if singular, unlike in general.
+    make = _Make(getkey, dtype)
+    gram = _gram(make.dense(5, 3, full))
+    solver = lx.Composed(well_posed)
+    for operator in (gram, -gram):
+        assert tree_allclose(
+            lx.slogdet(operator, solver), lx.slogdet(operator, lx.HEVD())
+        )
+    # With `well_posed=False` the rank, and so the sign, may not be known.
+    unknown = _gram(make.isometry(4, 4) @ make.diagonal(4, zeros=1))
+    assert tree_allclose(
+        lx.slogdet(unknown, lx.Composed(False))[0], jnp.ones((), dtype)
+    )
+    assert jnp.isnan(lx.slogdet(-unknown, lx.Composed(False))[0])

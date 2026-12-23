@@ -33,7 +33,9 @@ from .._operator import (
     is_circulant,
     is_diagonal,
     is_lower_triangular,
+    is_negative_semidefinite,
     is_partial_isometry,
+    is_positive_semidefinite,
     is_tridiagonal,
     is_upper_triangular,
     linearise,
@@ -217,6 +219,17 @@ def _peel(
     return left, _compose(chain) if chain else None, right, scalings
 
 
+def _static_sign(operator: AbstractLinearOperator, rank: int | None) -> int | None:
+    """The sign of the (pseudo)determinant of `operator`, i.e. the product of its
+    nonzero eigenvalues, if this follows from its tags and structure.
+    """
+    if is_positive_semidefinite(operator):
+        return 1
+    if is_negative_semidefinite(operator) and rank is not None:
+        return (-1) ** rank
+    return None
+
+
 def _split(
     solver: "Composed", operator: AbstractLinearOperator
 ) -> list[tuple[AbstractDirectLinearSolver, AbstractLinearOperator]]:
@@ -290,24 +303,22 @@ def _split(
 
     # Splitting loses any rank tags on the composition. Every core has the same rank as
     # the composition, so add them back: the upper bound may not follow from the core
-    # itself, and solvers for `well_posed=False` check the lower bound.
+    # itself, and with `well_posed=False` the lower bound gives a cheaper solver if it
+    # is full rank, and is otherwise checked.
     rank_tag = RankRangeTag(*rank_range(operator))
     out = []
     for piece_solver, x in chain:
         if piece_solver is None:
             x = TaggedLinearOperator(x, rank_tag)
-            well_posed = solver.well_posed
-            if well_posed is False and rank == min(x.in_size(), x.out_size()):
-                # Guaranteed to be full rank, so this does not need an SVD.
-                well_posed = None
-            piece_solver = AutoLinearSolver(well_posed)
+            piece_solver = AutoLinearSolver(solver.well_posed)
         out.append((piece_solver, x))
     return out
 
 
-# `(parts, nonsingular)`. For each part, in the order that they are solved, `parts` has
-# its solver and state. `nonsingular` is whether the operator is square, and either
-# guaranteed or assumed to be nonsingular.
+# `(parts, (nonsingular, sign))`. For each part, in the order that they are solved,
+# `parts` has its solver and state. `nonsingular` is whether the operator is square, and
+# either guaranteed or assumed to be nonsingular. `sign` is that of its
+# (pseudo)determinant, if known statically.
 _ComposedState: TypeAlias = tuple[
     tuple[tuple[AbstractDirectLinearSolver, Any], ...], eqxi.Static
 ]
@@ -362,7 +373,9 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
         parts = tuple((s, s.init(x, {})) for s, x in _split(self, operator))
         rank = assumed_rank(self, operator)
         nonsingular = rank == operator.in_size() == operator.out_size()
-        return parts, eqxi.Static(nonsingular)
+        exact = self.assume_full_rank() or rank == max_rank(operator)
+        sign = _static_sign(operator, rank if exact else None)
+        return parts, eqxi.Static((nonsingular, sign))
 
     def compute(
         self, state: _ComposedState, vector: PyTree[Array], options: dict[str, Any]
@@ -377,15 +390,15 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
 
     def transpose(self, state: _ComposedState, options: dict[str, Any]):
         del options
-        parts, nonsingular = state
+        parts, static = state
         parts = tuple((s, s.transpose(x, {})[0]) for s, x in reversed(parts))
-        return (parts, nonsingular), {}
+        return (parts, static), {}
 
     def conj(self, state: _ComposedState, options: dict[str, Any]):
         del options
-        parts, nonsingular = state
+        parts, static = state
         parts = tuple((s, s.conj(x, {})[0]) for s, x in parts)
-        return (parts, nonsingular), {}
+        return (parts, static), {}
 
     def slogdet(
         self, state: _ComposedState, options: dict[str, Any]
@@ -394,12 +407,15 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
         # The absolute (pseudo)determinant is the product of the nonzero singular
         # values, which is multiplicative over every split that we make. The sign is
         # only multiplicative if the parts are all square and nonsingular.
-        parts, nonsingular = state
+        parts, static = state
+        nonsingular, static_sign = static.value
         signs, logabsdets = zip(*[s.slogdet(x, {}) for s, x in parts])
         with jax.numpy_dtype_promotion("standard"):  # Real and complex factors.
             sign = ft.reduce(op.mul, signs)
             logabsdet = ft.reduce(op.add, logabsdets)
-        if not nonsingular.value:
+        if static_sign is not None:
+            sign = jnp.full_like(sign, static_sign)
+        elif not nonsingular:
             sign = jnp.full_like(sign, jnp.nan)
         return sign, logabsdet
 
