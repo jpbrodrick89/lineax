@@ -30,7 +30,7 @@ from .._norm import max_norm, two_norm
 from .._operator import AbstractLinearOperator, conj, linearise
 from .._solution import RESULTS
 from .base import AbstractLinearSolver
-from .misc import preconditioner_and_y0
+from .misc import check_rank_compat, preconditioner_and_y0
 
 
 _GMRESState: TypeAlias = AbstractLinearOperator
@@ -76,6 +76,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 )
 
     def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
+        check_rank_compat(self, operator)
         del options
         if not structure_equal(operator.in_structure(), operator.out_structure()):
             raise ValueError(
