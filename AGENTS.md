@@ -4,7 +4,6 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes. In particular, it
 
 ## Running tests
 
-- Run only the tests for the behaviour you changed, by name: `uv run python -m pytest tests/test_x.py -k name`. Aim for under a minute.
-- Don't run whole test files "to be safe", in the foreground or background. Some take many minutes. CI runs the full suite.
-- For changes to error messages, docstrings or docs: search `tests/` for the old wording, run only the tests that match, and stop there.
-- Don't delay a commit or push for broader test runs. Say what you didn't run.
+- The full test suite takes over an hour, and some individual test files take many minutes, so leave the full suite to CI. Run the tests relevant to your change, e.g. `uv run python -m pytest tests/test_x.py -k name`.
+- Match the amount of testing to the change: a new feature needs much more than a small fix. For changes to error messages, docstrings or docs, search `tests/` for the old wording and run only the tests that match.
+- Say which tests you ran.
