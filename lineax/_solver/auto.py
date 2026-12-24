@@ -96,10 +96,13 @@ class AutoLinearSolver(AbstractDirectLinearSolver[_AutoLinearSolverState]):
             if operator.in_size() != operator.out_size():
                 raise ValueError(
                     "Cannot use `AutoLinearSolver(well_posed=True)` with a non-square "
-                    "operator. If you are trying solve a least-squares problem then "
-                    "you should pass `solver=AutoLinearSolver(well_posed=False)`. By "
-                    "default `lineax.linear_solve` assumes that the operator is "
-                    "square and nonsingular."
+                    "operator. If you are trying to solve a least-squares or "
+                    "minimum-norm problem then you should pass "
+                    "`solver=AutoLinearSolver(well_posed=None)` if the operator has "
+                    "full rank, or the more expensive "
+                    "`solver=AutoLinearSolver(well_posed=False)` if it may be "
+                    "rank-deficient. By default `lineax.linear_solve` assumes that the "
+                    "operator is square and nonsingular."
                 )
             if is_diagonal(operator):
                 solver = Diagonal(well_posed=True)

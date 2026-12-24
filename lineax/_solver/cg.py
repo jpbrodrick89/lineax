@@ -92,7 +92,11 @@ class CG(AbstractLinearSolver[_CGState]):
             )
         if not is_semidefinite(operator):
             raise ValueError(
-                "`CG()` may only be used for (semi)definite linear operators"
+                "`CG()` may only be used for (semi)definite linear operators. This is "
+                "not inferred from the operator's values: if it is (semi)definite, "
+                "then declare this with a tag, e.g. `lineax.positive_semidefinite_tag`."
+                " Otherwise, consider `lineax.Normal(lineax.CG(...))`, "
+                "`lineax.GMRES` or `lineax.BiCGStab`."
             )
         # Note that we do not need to know *which* sign the operator has: the CG
         # recurrence in `compute` is invariant under `(A, b) -> (-A, -b)`. Substituting
@@ -119,7 +123,11 @@ class CG(AbstractLinearSolver[_CGState]):
         operator = state
         preconditioner, y0 = preconditioner_and_y0(operator, vector, options)
         if not is_positive_semidefinite(preconditioner):
-            raise ValueError("The preconditioner must be positive definite.")
+            raise ValueError(
+                "The preconditioner must be positive definite. This is not inferred "
+                "from its values: if it is positive definite, then declare this with "
+                "`lineax.positive_semidefinite_tag`."
+            )
         leaves, _ = jtu.tree_flatten(vector)
         size = sum(leaf.size for leaf in leaves)
         if self.max_steps is None:

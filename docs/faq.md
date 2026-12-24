@@ -28,12 +28,19 @@ See [`jax.numpy.linalg`](https://jax.readthedocs.io/en/latest/jax.numpy.html#mod
 
 ## How do I solve multiple systems of equations (i.e. `AX = B`)?
 
-Solvers implemented in Lineax target single systems of linear equations (i.e., `Ax = b`), however, using `jax.vmap` or `equinox.filter_vmap`, it can solve multiple systems with minimal effort.
+[`lineax.linear_solve`][] solves for a single vector, i.e. `Ax = b`. To solve for every column of a matrix `B`, use `jax.vmap` with [`lineax.invert`][]:
 
 ```python
-multi_linear_solve = eqx.filter_vmap(lx.linear_solve, in_axes=(None, 1))
-#  or    
-multi_linear_solve = jax.vmap(lx.linear_solve, in_axes=(None, 1))
+X = jax.vmap(lx.invert(operator).mv, in_axes=1, out_axes=1)(B)
+```
+
+This returns the same as `jnp.linalg.solve(A, B)`, with one solution per column. With a direct solver, the factorisation is computed once and shared between the columns.
+
+If you also need the other fields of [`lineax.Solution`][] (e.g. `stats`), then `jax.vmap` over [`lineax.linear_solve`][] instead. Note that `jax.vmap` puts the batch axis first by default, so then the solutions are the *rows* of `value`:
+
+```python
+solution = jax.vmap(lx.linear_solve, in_axes=(None, 1))(operator, B)
+X = solution.value.T
 ```
 
 ## How do I compute a Gaussian log-likelihood (e.g. the log marginal likelihood of a Gaussian process)?

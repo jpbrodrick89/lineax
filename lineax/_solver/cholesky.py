@@ -56,7 +56,9 @@ class Cholesky(AbstractDirectLinearSolver[_CholeskyState]):
         if not is_semidefinite(operator):
             raise ValueError(
                 "`Cholesky(..., normal=False)` may only be used for positive "
-                "or negative definite linear operators"
+                "or negative definite linear operators. This is not inferred from the "
+                "operator's values: if it is definite, then declare this with a tag, "
+                "e.g. `lineax.positive_semidefinite_tag`."
             )
         matrix = operator.as_matrix()
         m, n = matrix.shape

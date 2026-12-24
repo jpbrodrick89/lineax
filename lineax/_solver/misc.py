@@ -37,21 +37,31 @@ if TYPE_CHECKING:
     from .base import AbstractLinearSolver
 
 
+def check_preconditioner(preconditioner: Any) -> None:
+    if not isinstance(preconditioner, AbstractLinearOperator):
+        raise ValueError(
+            "The preconditioner must be a `lineax.AbstractLinearOperator`, but got a "
+            f"`{type(preconditioner).__name__}`. If you are trying to pass a matrix "
+            "then this should be passed as `lineax.MatrixLinearOperator(matrix)`, with "
+            "`lineax.positive_semidefinite_tag` if the solver is `lineax.CG`."
+        )
+
+
 def preconditioner_and_y0(
     operator: AbstractLinearOperator, vector: PyTree[Array], options: dict[str, Any]
 ):
     structure = operator.in_structure()
     try:
-        preconditioner = linearise(options["preconditioner"])
+        preconditioner = options["preconditioner"]
     except KeyError:
         preconditioner = IdentityLinearOperator(structure)
     else:
-        if not isinstance(preconditioner, AbstractLinearOperator):
-            raise ValueError("The preconditioner must be a linear operator.")
+        check_preconditioner(preconditioner)
+        preconditioner = linearise(preconditioner)
         if not structure_equal(preconditioner.in_structure(), structure):
             raise ValueError(
                 "The preconditioner must have `in_structure` that matches the "
-                "operator's `in_strucure`."
+                "operator's `in_structure`."
             )
         if not structure_equal(preconditioner.out_structure(), structure):
             raise ValueError(

@@ -28,7 +28,7 @@ from .._operator import (
 from .._solution import RESULTS
 from .._tags import positive_semidefinite_tag
 from .base import AbstractDirectLinearSolver, AbstractLinearSolver
-from .misc import check_rank_compat, without_y0
+from .misc import check_preconditioner, check_rank_compat, without_y0
 from .randomised import AbstractSketchingSolver
 
 
@@ -40,6 +40,7 @@ def _normal_preconditioner(options: dict[str, Any], tall: bool) -> dict[str, Any
     preconditioner = options.get("preconditioner")
     inner_options = without_y0(options)
     if preconditioner is not None:
+        check_preconditioner(preconditioner)
         preconditioner = linearise(preconditioner)
         if tall:
             inner_options["preconditioner"] = TaggedLinearOperator(

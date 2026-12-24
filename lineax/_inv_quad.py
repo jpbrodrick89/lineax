@@ -162,8 +162,13 @@ def inv_quad(
         )
     if not is_hermitian(operator):
         raise ValueError(
-            "`lineax.inv_quad` requires a Hermitian operator. For a "
-            "non-Hermitian operator, take the inner product of `vector` with "
+            "`lineax.inv_quad` requires a Hermitian operator. This is not inferred "
+            "from the operator's values: if it is Hermitian (e.g. real symmetric), "
+            "then declare this with a tag, e.g. "
+            "`lineax.MatrixLinearOperator(matrix, lineax.positive_semidefinite_tag)`, "
+            "or `lineax.hermitian_tag` if it may be indefinite. Other operators can be "
+            "wrapped in a `lineax.TaggedLinearOperator`. For a non-Hermitian operator, "
+            "take the inner product of `vector` with "
             "`lineax.linear_solve(operator, vector).value` instead."
         )
     if options is None:

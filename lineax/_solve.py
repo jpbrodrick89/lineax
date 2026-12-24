@@ -28,7 +28,7 @@ from jax._src.ad_util import stop_gradient_p
 from jaxtyping import ArrayLike, PyTree
 
 from ._custom_types import sentinel
-from ._misc import inexact_asarray, strip_weak_dtype, structure_equal
+from ._misc import inexact_asarray, num_columns, strip_weak_dtype, structure_equal
 from ._operator import (
     AbstractLinearOperator,
     FunctionLinearOperator,
@@ -698,11 +698,23 @@ def linear_solve(
     vector_struct = strip_weak_dtype(jax.eval_shape(lambda: vector))
     operator_out_structure = strip_weak_dtype(operator.out_structure())
     if not structure_equal(vector_struct, operator_out_structure):
-        raise ValueError(
+        msg = (
             "Vector and operator structures do not match. Got a vector with structure "
             f"{vector_struct} and an operator with out-structure "
-            f"{operator_out_structure}"
+            f"{operator_out_structure}."
         )
+        try:
+            is_matrix = num_columns(vector, operator_out_structure) is not None
+        except ValueError:
+            is_matrix = False
+        if is_matrix:
+            msg += (
+                " `lineax.linear_solve` solves for a single vector. If you are trying "
+                "to solve `AX = B` for a matrix `B`, then `jax.vmap` over its columns: "
+                "`jax.vmap(lineax.invert(operator, solver).mv, in_axes=-1, "
+                "out_axes=-1)(B)`."
+            )
+        raise ValueError(msg)
     if partial_isometry_fast_path(solver, operator, options):
         # The pseudoinverse of a partial isometry is its conjugate transpose, so no
         # factorisation is needed. (For an `IdentityLinearOperator` this is just the

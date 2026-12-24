@@ -12,6 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Lineax: linear solves, linear least squares and determinants in JAX.
+
+Everything is built from three pieces:
+
+1. An operator represents the matrix `A`, without necessarily materialising it. E.g.
+    `MatrixLinearOperator`, `DiagonalLinearOperator`, `JacobianLinearOperator`, or
+    `FunctionLinearOperator`. Operators support `+`, `-`, `@`, `.T`, `.H` and scaling.
+2. Tags declare structure that the operator is known to have, e.g.
+    `positive_semidefinite_tag`. Values are never inspected to infer structure, so an
+    untagged matrix is treated as a general one, and a wrong tag may silently give a
+    wrong result.
+3. A solver. The default, `AutoLinearSolver(well_posed=True)`, picks an efficient one
+    from the operator's type and tags.
+
+```python
+import lineax as lx
+
+operator = lx.MatrixLinearOperator(matrix, lx.positive_semidefinite_tag)
+x = lx.linear_solve(operator, vector).value
+```
+
+What to use:
+
+- `Ax = b`: `linear_solve`. For many right-hand sides, `jax.vmap` over
+    `invert(operator).mv`.
+- Least squares or minimum norm: `linear_solve` with
+    `solver=AutoLinearSolver(well_posed=None)` for full rank, or `well_posed=False`
+    (more expensive) if `A` may be rank-deficient.
+- `A^{-1}` (or the pseudoinverse) as an operator: `invert`.
+- `log|det A|`: `slogdet`.
+- `x^H A^{-1} x` for Hermitian `A`, e.g. in a Gaussian log-likelihood: `inv_quad`.
+- Only matrix-vector products are available: `CG` for (semi)definite operators, else
+    `Normal(CG(...))`, `LSMR`, `GMRES` or `BiCGStab`. For low-rank operators,
+    `RandomisedSVD` or `RandomisedHEVD`.
+
+All of these have efficient and numerically stable derivatives, so there is no need to
+write custom derivative rules for them.
+
+Documentation: https://docs.kidger.site/lineax
+"""
+
 import importlib.metadata
 
 from . import internal as internal

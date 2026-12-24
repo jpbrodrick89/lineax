@@ -92,7 +92,9 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         if not is_hermitian(operator):
             raise ValueError(
                 f"`{type(self).__name__}` may only be used for linear solves with "
-                "Hermitian matrices."
+                "Hermitian matrices. This is not inferred from the operator's values: "
+                "if it is Hermitian (e.g. real symmetric), then declare this with a "
+                "tag, e.g. `lineax.hermitian_tag`."
             )
         # Ascending (signed) order. A sketch may hold fewer than `m` eigenpairs.
         w, v = self._eigh(operator)
