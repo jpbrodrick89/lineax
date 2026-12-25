@@ -76,6 +76,31 @@ def test_gmres_preconditioned_residual(dtype, tol, norm):
     )
 
 
+def test_gmres_early_exit_ill_conditioned_preconditioner():
+    """Early exit within a restart cycle is decided using the preconditioned residual.
+    If that is already small whilst the original residual is not, then the restart cycle
+    must still take a step, rather than stagnating.
+    """
+    row_scale = jnp.array([1e4, 1e2, 1.0, 1e-2, 1e-4])
+    matrix = 4 * jnp.eye(5) + jnp.eye(5, k=1) - 2 * jnp.eye(5, k=-1)
+    matrix = row_scale[:, None] * matrix
+    vector = row_scale * jnp.array([1e-4, 1.0, -1.0, 2.0, 1.0])
+    preconditioner = lx.DiagonalLinearOperator(1 / jnp.diag(matrix))
+    tol = 1e-8
+
+    solution = lx.linear_solve(
+        lx.MatrixLinearOperator(matrix),
+        vector,
+        lx.GMRES(rtol=tol, atol=tol, restart=2, max_steps=200),
+        options={"preconditioner": preconditioner},
+        throw=False,
+    )
+
+    assert solution.result == lx.RESULTS.successful
+    residual = lxi.max_norm(vector - matrix @ solution.value)
+    assert residual <= tol + tol * lxi.max_norm(vector)
+
+
 def test_nontrivial_pytree_operator():
     x = [[1, 5.0], [jnp.array(-2), jnp.array(-2.0)]]
     y = [3, 4]
