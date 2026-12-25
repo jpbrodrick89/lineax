@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Core JAX has some numerical issues with their lstsq gradients.
-# See https://github.com/google/jax/issues/14868
+# Core JAX has some numerical issues with the second derivatives of their lstsq, if the
+# matrix has repeated singular values. (Before JAX 0.12.2 this affected first
+# derivatives as well, see https://github.com/jax-ml/jax/issues/14868.)
 # This demonstrates that we don't have the same issue!
 
 import sys
@@ -27,22 +28,27 @@ sys.path.append("../tests")
 from helpers import finite_difference_jvp  # pyright: ignore
 
 
+# For the finite differences.
+jax.config.update("jax_enable_x64", True)
+
 a_primal = (jnp.eye(3),)
-a_tangent = (jnp.zeros((3, 3)),)
+a_tangent = (jnp.arange(9.0).reshape(3, 3),)
 
 
 def jax_solve(a):
-    sol, _, _, _ = jnp.linalg.lstsq(a, jnp.arange(3))  # pyright: ignore
-    return sol
+    sol, _, _, _ = jnp.linalg.lstsq(a, jnp.arange(3.0))  # pyright: ignore
+    return sol.sum()
 
 
 def lx_solve(a):
     op = lx.MatrixLinearOperator(a)
-    return lx.linear_solve(op, jnp.arange(3)).value
+    return lx.linear_solve(op, jnp.arange(3.0), lx.SVD()).value.sum()
 
 
-_, true_jvp = finite_difference_jvp(jax_solve, a_primal, a_tangent)
-_, jax_jvp = jax.jvp(jax_solve, a_primal, a_tangent)
-_, lx_jvp = jax.jvp(lx_solve, a_primal, a_tangent)
+jax_grad = jax.grad(jax_solve)
+lx_grad = jax.grad(lx_solve)
+_, true_jvp = finite_difference_jvp(lx_grad, a_primal, a_tangent)
+_, jax_jvp = jax.jvp(jax_grad, a_primal, a_tangent)
+_, lx_jvp = jax.jvp(lx_grad, a_primal, a_tangent)
 assert jnp.isnan(jax_jvp).all()
-assert jnp.allclose(true_jvp, lx_jvp)
+assert jnp.allclose(true_jvp, lx_jvp, atol=1e-5)

@@ -10,7 +10,7 @@ Lineax offers several improvements. Most notably:
 
 - A consistent API. The built-in JAX operations all differ from each other slightly, and are split across `jax.numpy`, `jax.scipy`, and `jax.scipy.sparse`.
 
-- Numerically stable gradients. The existing JAX implementations will sometimes return `NaN`s!
+- Numerically stable derivatives. The existing JAX implementations will sometimes return `NaN`s! (For example, for [second derivatives of least-squares solves](./examples/least_squares.ipynb#correctness-second-derivatives).)
 
 - Some faster compile times and run times in a few places.
 
