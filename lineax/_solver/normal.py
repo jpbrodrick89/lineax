@@ -20,7 +20,9 @@ from jaxtyping import Array, PyTree
 
 from .._operator import (
     AbstractLinearOperator,
+    CongruenceLinearOperator,
     conj,
+    IdentityLinearOperator,
     linearise,
     materialise,
     TaggedLinearOperator,
@@ -131,23 +133,20 @@ class Normal(
     def init(self, operator, options):
         check_rank_compat(self, operator)
         tall = operator.out_size() >= operator.in_size()
-        # Direct solvers materialise the operator; materialise first to avoid
-        # computing (op^H @ op).as_matrix() twice via the two branches.
-        # For iterative and randomised solvers we only linearise to avoid eager
-        # materialisation.
-        lin_op = (
-            materialise(operator)
-            if _materialise_first(self.inner_solver)
-            else linearise(operator)
-        )
-        if tall:
-            inner_operator = conj(lin_op.transpose()) @ lin_op
+        # Solvers that materialise the gram operator may as well materialise `operator`
+        # first. This supports functions that cannot be transposed. For other solvers we
+        # only linearise, to avoid eager materialisation.
+        if _materialise_first(self.inner_solver):
+            operator = materialise(operator)
         else:
-            inner_operator = lin_op @ conj(lin_op.transpose())
-        inner_operator = TaggedLinearOperator(inner_operator, positive_semidefinite_tag)
+            operator = linearise(operator)
+        operator_conj_transpose = conj(operator.transpose())
+        P = operator if tall else operator_conj_transpose
+        inner_operator = CongruenceLinearOperator(
+            IdentityLinearOperator(P.out_structure()), P
+        )
         inner_options = _normal_preconditioner(options, tall)
         inner_state = self.inner_solver.init(inner_operator, inner_options)
-        operator_conj_transpose = conj(lin_op.transpose())
         return inner_state, eqxi.Static(tall), operator_conj_transpose, inner_options
 
     def compute(
@@ -220,7 +219,7 @@ class Normal(
         ],
         options: dict[str, Any],
     ) -> tuple[Array, Array]:
-        if not _is_direct(self.inner_solver):
+        if not isinstance(self.inner_solver, AbstractDirectLinearSolver | Normal):
             raise TypeError(
                 f"`Normal.slogdet` requires a direct inner solver, "
                 f"got {type(self.inner_solver).__name__}. "
@@ -231,7 +230,7 @@ class Normal(
         # log|det(A A^H)| = 2 * log|det(A)| for wide A (m < n)
         # so log|det(A)| = 0.5 * log|det(normal_operator)|
         # The gram matrix construction destroys sign information, so sign is nan.
-        inner_sign, inner_lad = self.inner_solver.slogdet(inner_state, inner_options)  # pyright: ignore[reportAttributeAccessIssue]
+        inner_sign, inner_lad = self.inner_solver.slogdet(inner_state, inner_options)  # pyright: ignore
         lad = 0.5 * inner_lad
         # The gram operator has the operator's dtype, and so does its `sign`: complex
         # for a complex operator, unlike the always-real `lad`.
@@ -250,27 +249,13 @@ Normal.__init__.__doc__ = """**Arguments:**
 """
 
 
-def _is_direct(solver: AbstractLinearSolver) -> bool:
-    """Returns `True` if `solver` is a direct solver that supports `slogdet`.
-
-    Direct solvers (e.g. [`lineax.LU`][], [`lineax.Cholesky`][],
-    [`lineax.SVD`][], [`lineax.Triangular`][], [`lineax.Diagonal`][],
-    [`lineax.Tridiagonal`][]) can compute determinants from their factored state.
-
-    [`lineax.Normal`][] with a direct inner solver also satisfies this check.
-    """
-    if isinstance(solver, Normal):
-        return _is_direct(solver.inner_solver)
-    return isinstance(solver, AbstractDirectLinearSolver)
-
-
 def _materialise_first(solver: AbstractLinearSolver) -> bool:
-    """Returns `True` if an operator should be materialised before passing its gram
-    operator to `solver`.
-
-    This is the case for all direct solvers, except for the randomised ones, as those
-    only use matrix-vector products.
+    """Returns `True` if `solver` materialises the operator it is given. This is the
+    case for all direct solvers, except for the randomised ones, as those only use
+    matrix-vector products.
     """
     if isinstance(solver, Normal):
         return _materialise_first(solver.inner_solver)
-    return _is_direct(solver) and not isinstance(solver, AbstractSketchingSolver)
+    return isinstance(solver, AbstractDirectLinearSolver) and not isinstance(
+        solver, AbstractSketchingSolver
+    )
