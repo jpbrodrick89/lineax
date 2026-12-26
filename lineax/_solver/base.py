@@ -266,8 +266,10 @@ class AbstractDirectLinearSolver(AbstractLinearSolver[_SolverState]):
         only have [`lineax.partial_isometry_tag`][].
 
         If a tolerance decides which columns are zero, then it must be the same as in
-        `compute`, as derivatives of the basis use both. This method is called every
-        time that the basis is applied, so any expensive work belongs in `init`. The
-        adjoint of the operator is used as well, so must be available: for a
-        [`lineax.FunctionLinearOperator`][], JAX must be able to transpose the function.
+        `compute`, as derivatives of the basis use both. This method is called once per
+        basis, and not every time that it is applied. So any expensive work that only
+        the basis needs belongs here instead of in `init`, but outside of the operator's
+        own function. The adjoint of the operator is used as well, so must be available:
+        for a [`lineax.FunctionLinearOperator`][], JAX must be able to transpose the
+        function.
         """

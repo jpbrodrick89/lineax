@@ -289,6 +289,27 @@ def test_unavailable_raises(getkey):
     assert isinstance(lx.row_space(full_rank, NoBasis()), lx.IdentityLinearOperator)
 
 
+@pytest.mark.parametrize("space", _spaces)
+def test_solver_basis_called_once(space, getkey):
+    """`solver.basis` may be expensive, so applying a basis must not call it again."""
+    num_calls = 0
+
+    class CountingSVD(lx.SVD):
+        def basis(self, state, options, space):
+            nonlocal num_calls
+            num_calls += 1
+            return super().basis(state, options, space)
+
+    def fn(matrix):
+        operator = lx.MatrixLinearOperator(matrix)
+        basis = _basis_fns[space](operator, CountingSVD())
+        project = lambda x, _: (basis.mv(basis.H.mv(x)), None)
+        return jnp.sum(jax.lax.scan(project, jnp.arange(4.0), length=3)[0] ** 2)
+
+    jax.grad(fn)(_low_rank(getkey, 6, 4, 2, jnp.float64))
+    assert num_calls == 1
+
+
 @pytest.mark.parametrize("dtype", _dtypes)
 def test_transposed_state(dtype, getkey):
     """The basis for `Aᴴ` can be read off a state for `A`."""

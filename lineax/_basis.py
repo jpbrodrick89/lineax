@@ -64,9 +64,13 @@ _Space = Literal["row", "null"]
 #
 # Primitives
 #
-# Both primitives take `(operator, state, vector, options, solver, adjoint)` and apply
-# `B` (or `Bᴴ`, if `adjoint`) to `vector`, where `B = solver.basis(state, options,
-# space)`.
+# Both primitives take `(operator, state, basis, vector, options, solver, adjoint)` and
+# apply `B` (or `Bᴴ`, if `adjoint`) to `vector`, where `B` is `basis`, as returned by
+# `solver.basis(state, options, space)`. The other inputs are only for the derivatives.
+#
+# `basis` is an input, rather than being read off `state` here, as `solver.basis` may do
+# expensive work (e.g. `SVD` does a QR decomposition). This would otherwise be repeated
+# every time that the basis is applied: on the GPU, XLA does not move it out of a loop.
 #
 # `adjoint` is a flag, rather than riding on the state as for `linear_solve`. The
 # adjoint of `A⁺` is the solve against `Aᴴ`, because inverse commutes with adjoint; but
@@ -84,17 +88,15 @@ def _primitive(space: _Space):
     return _row_space_mv_p if space == "row" else _null_space_mv_p
 
 
-def _bind(space: _Space, operator, state, vector, options, solver, adjoint):
+def _bind(space: _Space, operator, state, basis, vector, options, solver, adjoint):
     (out,) = eqxi.filter_primitive_bind(
-        _primitive(space), operator, state, vector, options, solver, adjoint
+        _primitive(space), operator, state, basis, vector, options, solver, adjoint
     )
     return out
 
 
-def _basis_mv(space: _Space, operator, state, vector, options, solver, adjoint):
-    del operator
-    basis = solver.basis(state, options, space)
-    assert basis is not None  # Checked in `_basis`, before binding.
+def _basis_mv(space: _Space, operator, state, basis, vector, options, solver, adjoint):
+    del space, operator, state, options, solver
     # `basis.H` transposes `basis` by `jax.linear_transpose` of its mv, which runs
     # forward here, inside the impl. This is the only inner transposition, and is the
     # reason for the transpose rule in `_solver/ormqr.py`.
@@ -102,13 +104,13 @@ def _basis_mv(space: _Space, operator, state, vector, options, solver, adjoint):
 
 
 def _basis_mv_abstract_eval(
-    space: _Space, operator, state, vector, options, solver, adjoint
+    space: _Space, operator, state, basis, vector, options, solver, adjoint
 ):
-    state, vector, options, solver = jtu.tree_map(
-        to_struct, (state, vector, options, solver)
+    state, basis, vector, options, solver = jtu.tree_map(
+        to_struct, (state, basis, vector, options, solver)
     )
     out = eqx.filter_eval_shape(
-        _basis_mv, space, operator, state, vector, options, solver, adjoint
+        _basis_mv, space, operator, state, basis, vector, options, solver, adjoint
     )
     return jtu.tree_map(to_shapedarray, out)
 
@@ -162,9 +164,9 @@ def _basis_mv_jvp(space: _Space, primals, tangents):
     #
     # As for `linear_solve`, the tangent solves use `throw=True`, as there is nowhere to
     # pipe their error.
-    operator, state, vector, options, solver, adjoint = primals
-    t_operator, _, t_vector, _, _, _ = tangents
-    bind = ft.partial(_bind, space, operator, state)
+    operator, state, basis, vector, options, solver, adjoint = primals
+    t_operator, _, _, t_vector, _, _, _ = tangents
+    bind = ft.partial(_bind, space, operator, state, basis)
     out = bind(vector, options, solver, adjoint)
 
     if any(t is not None for t in jtu.tree_leaves(t_vector, is_leaf=_is_none)):
@@ -222,12 +224,14 @@ def _basis_mv_transpose(space: _Space, inputs, cts_out):
     # The map `v -> Bv` is linear, so its transpose applies `Bᵀ`. The `adjoint` flag
     # gives `Bᴴ`, so `Bᵀ ct = conj(Bᴴ conj(ct))`; likewise for `v -> Bᴴv`. On the real
     # path `iscomplexobj` is False, and no conjugation is emitted.
-    operator, state, vector, options, solver, adjoint = inputs
+    operator, state, basis, vector, options, solver, adjoint = inputs
     (ct_out,) = cts_out
     is_complex = any(jnp.iscomplexobj(x) for x in jtu.tree_leaves(ct_out))
     if is_complex:
         ct_out = jtu.tree_map(jnp.conj, ct_out)
-    ct_vector = _bind(space, operator, state, ct_out, options, solver, not adjoint)
+    ct_vector = _bind(
+        space, operator, state, basis, ct_out, options, solver, not adjoint
+    )
     if is_complex:
         ct_vector = jtu.tree_map(jnp.conj, ct_vector)
     ct_vector = jtu.tree_map(_keep_undefined, vector, ct_vector, is_leaf=_is_undefined)
@@ -235,9 +239,10 @@ def _basis_mv_transpose(space: _Space, inputs, cts_out):
     # other inputs are nondifferentiable.
     ct_operator = jtu.tree_map(lambda _: None, operator)
     ct_state = jtu.tree_map(lambda _: None, state)
+    ct_basis = jtu.tree_map(lambda _: None, basis)
     ct_options = jtu.tree_map(lambda _: None, options)
     ct_solver = jtu.tree_map(lambda _: None, solver)
-    return ct_operator, ct_state, ct_vector, ct_options, ct_solver, None
+    return ct_operator, ct_state, ct_basis, ct_vector, ct_options, ct_solver, None
 
 
 # `create_vprim` vmaps the rules themselves, which keeps batching behind the primitive
@@ -337,12 +342,15 @@ def _basis(
             f"`{type(solver).__name__}` does not provide a basis for the {space} space "
             "of this operator."
         )
+    # As for the state: the derivatives come from the operator.
+    dynamic_basis, static_basis = eqx.partition(basis, eqx.is_array)
+    basis = eqx.combine(lax.stop_gradient(dynamic_basis), static_basis)
 
     options = eqxi.nondifferentiable(options, name=f"`{name}(..., options=...)`")
     solver = eqxi.nondifferentiable(solver, name=f"`{name}(..., solver=...)`")
 
     def mv(vector: PyTree[ArrayLike]) -> PyTree[Array]:
-        return _bind(space, operator, state, vector, options, solver, False)
+        return _bind(space, operator, state, basis, vector, options, solver, False)
 
     # Orthonormal columns (no mask) are also full rank, so solving against them needs no
     # factorisation even with a full-rank solver.
