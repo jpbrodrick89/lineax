@@ -43,6 +43,7 @@ from .misc import (
     transpose_packed_structures,
     unravel_solution,
 )
+from .ormqr import ormqr
 from .randomised import (
     AbstractSketchingSolver,
     adjoint_matmat,
@@ -207,24 +208,14 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
         lo, hi = ranks.value
         m, _ = u.shape
         k, n = vt.shape
-        if space == "null" and k < n:
-            if isinstance(self, SVD):
-                raise ValueError(
-                    "lineax.SVD: the null space of a wide operator is not available "
-                    "from its economy SVD, which only holds as many right singular "
-                    "vectors as the operator has rows; a full SVD "
-                    "(`full_matrices=True`) is not yet supported. (This is also the "
-                    "solver that `AutoLinearSolver(well_posed=False)` selects for a "
-                    "non-Hermitian operator.) Use `lineax.QR` if the operator has "
-                    "independent rows, or else `lineax.HEVD` on `A.H @ A`, whose null "
-                    "space is the same."
-                )
-            else:
-                raise ValueError(
-                    f"lineax.{type(self).__name__}: the null space is not available "
-                    "from a sketch, which only holds as many right singular vectors "
-                    "as it has random probes; use `lineax.SVD` instead."
-                )
+        # The null space also holds everything orthogonal to the rows of `vt`.
+        complement = space == "null" and k < n
+        if complement and not isinstance(self, SVD):
+            raise ValueError(
+                f"lineax.{type(self).__name__}: the null space is not available from a "
+                "sketch, which only holds as many right singular vectors as it has "
+                "random probes; use `lineax.SVD` instead."
+            )
         # The singular values are descending, so the first `rank` right singular vectors
         # span the row space, and the rest span the null space. We only know statically
         # that `lo <= rank <= hi`, so take every vector that might be in the subspace.
@@ -238,13 +229,33 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
                 mask = jnp.invert(mask)
             mask = mask[columns]
         v = vt[columns].conj().T
-        return flat_basis(
-            lambda c: jnp.matmul(v, c, precision=lax.Precision.HIGHEST),
-            v.shape[1],
-            v.dtype,
-            packed_structures,
-            mask,
-        )
+        num_v = v.shape[1]
+
+        if not complement:
+            return flat_basis(
+                lambda c: jnp.matmul(v, c, precision=lax.Precision.HIGHEST),
+                num_v,
+                v.dtype,
+                packed_structures,
+                mask,
+            )
+
+        # The first `k` columns of the `n x n` unitary `Q`, from a QR decomposition of
+        # `vtᴴ`, span the same space as the rows of `vt`. So its other `n - k` columns
+        # are the rest of the basis, whatever the rank. They are applied without forming
+        # them, unlike with `full_matrices=True`, which needs `n²` memory.
+        h, taus = jnp.linalg.qr(vt.conj().T, mode="raw")  # pyright: ignore
+        a = h.T
+        if mask is not None:
+            mask = jnp.concatenate([mask, jnp.ones(n - k, dtype=bool)])
+
+        def synthesis(c):
+            c_v, c_q = c[:num_v], c[num_v:]
+            z = jnp.pad(c_q, (k, 0))
+            qz = ormqr(a, taus, z[:, None], left=True, transpose=False)[:, 0]
+            return jnp.matmul(v, c_v, precision=lax.Precision.HIGHEST) + qz
+
+        return flat_basis(synthesis, num_v + n - k, v.dtype, packed_structures, mask)
 
     def assume_full_rank(self):
         return False

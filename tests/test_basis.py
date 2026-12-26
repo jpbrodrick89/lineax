@@ -59,6 +59,7 @@ def _cases(getkey, dtype):
     tall = jr.normal(getkey(), (6, 3), dtype)
     square = jr.normal(getkey(), (4, 4), dtype)
     low = _low_rank(getkey, 6, 4, 2, dtype)
+    wide_low = _low_rank(getkey, 4, 6, 2, dtype)
     hpsd = jr.normal(getkey(), (5, 3), dtype)
     hpsd = hpsd @ hpsd.conj().T
     hindef = _low_rank(getkey, 5, 3, 3, dtype)
@@ -76,6 +77,10 @@ def _cases(getkey, dtype):
         (low, matrix(low, lx.MaxRankTag(3)), lx.SVD(), 2),
         (low, matrix(low, lx.MinRankTag(1)), lx.SVD(), 2),
         (tall, matrix(tall), lx.SVD(), 3),
+        (wide_low, matrix(wide_low), lx.SVD(), 2),
+        (wide_low, matrix(wide_low, lx.RankTag(2)), lx.SVD(), 2),
+        (wide_low, matrix(wide_low), lx.AutoLinearSolver(well_posed=False), 2),
+        (wide, matrix(wide, lx.full_rank_tag), lx.SVD(), 3),
         (hpsd, matrix(hpsd, lx.positive_semidefinite_tag), lx.HEVD(), 3),
         (
             hpsd,
@@ -114,6 +119,10 @@ def _case_ids():
         "svd-max-rank",
         "svd-min-rank",
         "svd-full",
+        "svd-wide",
+        "svd-wide-rank",
+        "auto-wide-low-rank",
+        "svd-wide-full",
         "hevd-psd",
         "hevd-psd-rank",
         "hevd-indefinite-max-rank",
@@ -230,16 +239,6 @@ def test_max_rank_undershoot_raises(getkey):
         jax.block_until_ready(lx.row_space(operator, lx.SVD()).as_matrix())
 
 
-def test_economy_svd_null_space_raises(getkey):
-    matrix = _low_rank(getkey, 3, 6, 2, jnp.float64)
-    operator = lx.MatrixLinearOperator(matrix)
-    with pytest.raises(ValueError, match="economy SVD"):
-        lx.null_space(operator, lx.SVD())
-    # ...but its row space is available.
-    z = lx.row_space(operator, lx.SVD()).as_matrix()
-    np.testing.assert_allclose(z @ z.T, _projector(matrix, "row"), atol=1e-8)
-
-
 @pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
 def test_randomised_sketch(solver_cls, getkey):
     # A sketch smaller than the operator still holds its range, but not its null space.
@@ -319,16 +318,22 @@ def test_transposed_state(dtype, getkey):
         for solver in solvers:
             state = solver.init(operator, {})
             state, options = solver.conj(*solver.transpose(state, {}))
-            z = lx.row_space(operator.H, solver, state=state, options=options)
-            z = z.as_matrix()
-            np.testing.assert_allclose(
-                z @ z.conj().T, _projector(operator.H.as_matrix(), "row"), atol=1e-8
-            )
+            for space, fn in _basis_fns.items():
+                z = fn(operator.H, solver, state=state, options=options).as_matrix()
+                np.testing.assert_allclose(
+                    z @ z.conj().T, _projector(operator.H.as_matrix(), space), atol=1e-8
+                )
 
 
-@pytest.mark.parametrize("well_posed", (None, False))
-def test_zero_dimensions(well_posed, getkey):
-    solver = lx.AutoLinearSolver(well_posed=well_posed)
+@pytest.mark.parametrize(
+    "solver",
+    (
+        lx.AutoLinearSolver(well_posed=None),
+        lx.AutoLinearSolver(well_posed=False),
+        lx.SVD(),
+    ),
+)
+def test_zero_dimensions(solver, getkey):
     for m, n in ((0, 0), (3, 0), (0, 3)):
         # Every vector is in the null space, and only zero is in the row space.
         operator = lx.MatrixLinearOperator(jnp.zeros((m, n)))
@@ -526,6 +531,7 @@ def _ad_cases(getkey, dtype):
     """`(matrix, tags, solver)` where the reference pseudoinverse is differentiable."""
     wide = jr.normal(getkey(), (3, 6), dtype)
     low = _low_rank(getkey, 6, 4, 2, dtype)
+    wide_low = _low_rank(getkey, 4, 6, 2, dtype)
     # Not `_low_rank`, whose extra random factor would square its conditioning.
     hpsd = jr.normal(getkey(), (5, 3), dtype)
     hpsd = hpsd @ hpsd.conj().T
@@ -533,11 +539,12 @@ def _ad_cases(getkey, dtype):
         (wide, (), lx.QR()),
         (low, (), lx.SVD()),
         (low, (lx.RankTag(2),), lx.SVD()),
+        (wide_low, (), lx.SVD()),
         (hpsd, (lx.positive_semidefinite_tag,), lx.HEVD()),
     ]
 
 
-_ad_ids = ["qr-wide", "svd-masked", "svd-exact", "hevd"]
+_ad_ids = ["qr-wide", "svd-masked", "svd-exact", "svd-wide", "hevd"]
 
 
 def _functional(space, tags, solver, u, v):

@@ -382,8 +382,7 @@ def null_space(
 
     - `operator`: a linear operator.
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use. Defaults to
-        `AutoLinearSolver(well_posed=None)`. Note that [`lineax.SVD`][] does not support
-        the null space of a wide operator.
+        `AutoLinearSolver(well_posed=None)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
     - `state`: as [`lineax.invert`][].
 
