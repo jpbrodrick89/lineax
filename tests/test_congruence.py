@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import lineax as lx
 import pytest
+from lineax._solver.composed import _split
 
 from .helpers import tree_allclose
 
@@ -248,6 +250,198 @@ def test_pytree(getkey):
     assert operator.in_structure() == operator.out_structure() == in_structure
     vector = (jnp.ones(1), jnp.arange(3.0))
     expected = jnp.linalg.solve(operator.as_matrix(), jnp.concatenate(vector))
-    for solver in (lx.AutoLinearSolver(True), lx.LU()):
+    for solver in (lx.AutoLinearSolver(True), lx.Composed(True)):
         solution = lx.linear_solve(operator, vector, solver).value
         assert tree_allclose(jnp.concatenate(solution), expected)
+
+
+def _parts(operator, well_posed):
+    parts, _ = lx.Composed(well_posed).init(operator, {})
+    names = [
+        type(state[0] if isinstance(s, lx.AutoLinearSolver) else s).__name__
+        for s, state in parts
+    ]
+    # Which parts reuse the factorisation of a later one.
+    _, shared = _split(lx.Composed(well_posed), operator)
+    return names, shared
+
+
+# name: (well_posed, make operator, solvers, shared)
+_composed = {
+    "dense": (
+        True,
+        lambda m: congruence(m.dense(), m.dense()),
+        ["LU", "LU", "LU"],
+        {0: 2},
+    ),
+    # `P` can itself be split, and `A` keeps its tags.
+    "split_P": (
+        True,
+        lambda m: congruence(m.psd(), m.lower() @ m.dense()),
+        ["LU", "Triangular", "Cholesky", "Triangular", "LU"],
+        {0: 4, 1: 3},
+    ),
+    "wrapped": (
+        True,
+        lambda m: 2.0
+        * lx.TaggedLinearOperator(congruence(m.dense(), -m.dense()), lx.full_rank_tag),
+        ["LU", "LU", "LU"],
+        {0: 2},
+    ),
+    "nested": (
+        True,
+        lambda m: congruence(congruence(m.dense(), m.lower()), m.dense()),
+        ["LU", "Triangular", "LU", "Triangular", "LU"],
+        {0: 4, 1: 3},
+    ),
+    "nested_P": (
+        True,
+        lambda m: congruence(m.lower(), congruence(m.lower(), m.dense())),
+        ["LU", "Triangular", "LU", "Triangular", "LU", "Triangular", "LU"],
+        {0: 6, 1: 5, 2: 4, 4: 6},
+    ),
+    "composed": (
+        True,
+        lambda m: m.lower() @ congruence(m.dense(), m.dense()),
+        ["Triangular", "LU", "LU", "LU"],
+        {1: 3},
+    ),
+    "symmetric_P": (
+        True,
+        lambda m: congruence(m.dense(), m.symmetric()),
+        ["LU", "LU", "LU"],
+        {0: 2},
+    ),
+    "unitary_P": (
+        False,
+        lambda m: congruence(m.diagonal(zeros=1), m.unitary()),
+        ["_Adjoint", "Diagonal", "_Adjoint"],
+        {},
+    ),
+    "unitary_A_scaled": (
+        None,
+        lambda m: 2.0 * congruence(m.unitary(), m.dense()),
+        ["LU", "_Adjoint", "LU"],
+        {},
+    ),
+    # Here `P` is not a part by itself.
+    "low_rank": (
+        None,
+        lambda m: congruence(m.dense(4, 2) @ m.dense(2, 4), m.dense()),
+        ["QR", "QR"],
+        {},
+    ),
+    # An operator of low rank.
+    "wide_P": (
+        None,
+        lambda m: congruence(m.psd(), m.dense(4, 6)),
+        ["QR", "Cholesky", "QR"],
+        {0: 2},
+    ),
+    "wide_unitary_P": (
+        False,
+        lambda m: congruence(m.diagonal(zeros=1), m.wide_unitary()),
+        ["_Adjoint", "Diagonal", "_Adjoint"],
+        {},
+    ),
+    # A low-rank operator is compressed to a smaller one of full rank.
+    "tall_P": (
+        True,
+        lambda m: congruence(m.dense(4, 2) @ m.dense(2, 4), m.dense(4, 2)),
+        ["LU", "LU"],
+        {},
+    ),
+    "false": (
+        False,
+        lambda m: congruence(
+            m.dense(4, 4, lx.full_rank_tag), m.dense(4, 4, lx.full_rank_tag)
+        ),
+        ["LU", "LU", "LU"],
+        {0: 2},
+    ),
+}
+
+
+@dtypes
+@pytest.mark.parametrize("name", _composed)
+def test_composed(name, dtype, getkey):
+    well_posed, make, solvers, shared = _composed[name]
+    operator = make(_Make(getkey, dtype))
+    assert _parts(operator, well_posed) == (solvers, shared)
+
+    solver = lx.Composed(well_posed)
+    pinv = jnp.linalg.pinv(operator.as_matrix(), rtol=1e-10)
+    vector = jr.normal(getkey(), (operator.in_size(),), dtype)
+    state = solver.init(operator, {})
+    state_t, _ = solver.transpose(state, {})
+    state_conj, _ = solver.conj(state, {})
+    assert tree_allclose(lx.linear_solve(operator, vector, solver).value, pinv @ vector)
+    assert tree_allclose(solver.compute(state_t, vector, {})[0], pinv.T @ vector)
+    assert tree_allclose(
+        solver.compute(state_conj, vector, {})[0], pinv.conj() @ vector
+    )
+
+    if name not in ("low_rank", "unitary_P", "wide_P", "wide_unitary_P"):
+        expected = tuple(jnp.linalg.slogdet(operator.as_matrix()))
+        assert tree_allclose(lx.slogdet(operator, solver), expected)
+
+
+@dtypes
+@pytest.mark.parametrize("name", ("split_P", "low_rank", "wide_P", "tall_P"))
+def test_composed_derivatives(name, dtype, getkey):
+    well_posed, make, _, _ = _composed[name]
+    operator = make(_Make(getkey, dtype))
+    vector = jr.normal(getkey(), (operator.in_size(),), dtype)
+    dynamic, static = eqx.partition(operator, eqx.is_inexact_array)
+    tangent = jax.tree.map(lambda x: jr.normal(getkey(), x.shape, x.dtype), dynamic)
+    # Perturb within the structure that is claimed.
+    tangent = jax.tree.map(
+        lambda x, t: x * jnp.real(t[0, 0]).astype(x.dtype), dynamic, tangent
+    )
+
+    @eqx.filter_jit
+    def derivatives(solver):
+        def solve(dynamic):
+            return lx.linear_solve(eqx.combine(dynamic, static), vector, solver).value
+
+        def loss(dynamic):
+            return jnp.sum(jnp.abs(solve(dynamic)) ** 2)
+
+        return jax.jvp(solve, (dynamic,), (tangent,)), jax.grad(loss)(dynamic)
+
+    assert tree_allclose(derivatives(lx.Composed(well_posed)), derivatives(lx.SVD()))
+
+
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+def test_composed_slogdet_derivative(dtype, getkey):
+    # `P` and its adjoint share a factorisation, but both contribute to the derivative.
+    a, p, t_p = jr.normal(getkey(), (3, 4, 4), dtype)
+    a = a @ a.conj().T + jnp.eye(4, dtype=dtype)
+
+    def slogdet(p):
+        operator = lx.CongruenceLinearOperator(
+            lx.MatrixLinearOperator(a, lx.positive_semidefinite_tag),
+            lx.MatrixLinearOperator(p),
+        )
+        return lx.slogdet(operator, lx.Composed(well_posed=True))
+
+    def expected(p):
+        return tuple(jnp.linalg.slogdet(p.conj().T @ a @ p))
+
+    out = jax.jvp(slogdet, (p,), (t_p,))
+    assert tree_allclose(out, jax.jvp(expected, (p,), (t_p,)))
+
+
+def test_composed_singular(getkey):
+    # If `A` is singular then `(P.H @ A @ P)^+ != P^-1 @ A^+ @ P^-H`, so this must not
+    # be split.
+    m = _Make(getkey, jnp.float64)
+    with pytest.raises(ValueError, match="cannot split"):
+        lx.Composed(well_posed=False).init(congruence(m.dense(), m.dense()), {})
+    # Likewise if `P` may be singular.
+    singular = congruence(m.dense(4, 4, lx.full_rank_tag), m.dense())
+    with pytest.raises(ValueError, match="full_rank_tag"):
+        lx.Composed(well_posed=False).init(singular, {})
+    # Likewise if `P` is tall.
+    with pytest.raises(ValueError, match="cannot split"):
+        lx.Composed(well_posed=True).init(congruence(m.psd(), m.dense(4, 2)), {})
