@@ -26,6 +26,7 @@ from ._operator import (
     AddLinearOperator as AddLinearOperator,
     CirculantLinearOperator as CirculantLinearOperator,
     ComposedLinearOperator as ComposedLinearOperator,
+    CongruenceLinearOperator as CongruenceLinearOperator,
     conj as conj,
     diagonal as diagonal,
     DiagonalLinearOperator as DiagonalLinearOperator,
