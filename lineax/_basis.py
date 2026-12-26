@@ -106,9 +106,8 @@ def _basis_mv(space: _Space, operator, state, basis, vector, options, solver, ad
 def _basis_mv_abstract_eval(
     space: _Space, operator, state, basis, vector, options, solver, adjoint
 ):
-    state, basis, vector, options, solver = jtu.tree_map(
-        to_struct, (state, basis, vector, options, solver)
-    )
+    # Only these two determine the output: see `_basis_mv`.
+    basis, vector = jtu.tree_map(to_struct, (basis, vector))
     out = eqx.filter_eval_shape(
         _basis_mv, space, operator, state, basis, vector, options, solver, adjoint
     )
