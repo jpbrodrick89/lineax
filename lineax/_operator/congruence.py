@@ -63,6 +63,8 @@ class CongruenceLinearOperator(AbstractLinearOperator):
     If `P` is square or wide then this has the same rank as `A`, so long as `P` has full
     rank. Tag it with [`lineax.full_rank_tag`][] to declare this.
 
+    In addition [`lineax.Composed`][] only has to factorise `P` once.
+
     !!! Example
 
         ```python
