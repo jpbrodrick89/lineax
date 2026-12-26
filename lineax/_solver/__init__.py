@@ -17,6 +17,7 @@ from .bicgstab import BiCGStab as BiCGStab
 from .cg import CG as CG, NormalCG as NormalCG
 from .cholesky import Cholesky as Cholesky
 from .circulant import Circulant as Circulant
+from .composed import Composed as Composed
 from .diagonal import Diagonal as Diagonal
 from .gmres import GMRES as GMRES
 from .hevd import (

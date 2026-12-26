@@ -77,6 +77,7 @@ from ._solver import (
     CG as CG,
     Cholesky as Cholesky,
     Circulant as Circulant,
+    Composed as Composed,
     Diagonal as Diagonal,
     GMRES as GMRES,
     HEVD as HEVD,

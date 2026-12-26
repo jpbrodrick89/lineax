@@ -39,7 +39,6 @@ from ._operator import (
     is_semidefinite,
     linearise,
     max_rank,
-    min_rank,
     rank_range,
     TaggedLinearOperator,
     TangentLinearOperator,
@@ -57,7 +56,7 @@ from ._solver.base import (
     AbstractDirectLinearSolver as AbstractDirectLinearSolver,
     AbstractLinearSolver as AbstractLinearSolver,
 )
-from ._solver.misc import without_y0
+from ._solver.misc import adjoint_is_traceable, assumed_rank, without_y0
 from ._solver.randomised import AbstractSketchingSolver
 from ._tags import (
     hermitian_tag,
@@ -171,8 +170,7 @@ def assumed_full_rank(
     it is.
     """
     dim_bound = min(operator.in_size(), operator.out_size())
-    rank = max_rank(operator) if solver.assume_full_rank() else min_rank(operator)
-    return rank == dim_bound
+    return assumed_rank(solver, operator) == dim_bound
 
 
 def _truncated_rank(
@@ -488,26 +486,6 @@ eqxi.register_impl_finalisation(linear_solve_p)
 #
 
 
-def _adjoint_is_traceable(operator: AbstractLinearOperator) -> bool:
-    """Whether `operator.H.mv` can be traced at all.
-
-    A Hermitian operator is its own adjoint, but otherwise `A^H` transposes `A`, and
-    not every operator can be transposed -- e.g. a `FunctionLinearOperator` whose
-    function has a `lax.while_loop` with a dynamic trip count is linear, and can be
-    applied, differentiated and materialised (which is all a direct or Krylov solver
-    needs), but not transposed. Checked abstractly, so this costs trace time only.
-    """
-    if is_hermitian(operator):
-        return True
-    try:
-        eqx.filter_eval_shape(
-            lambda op, v: op.H.mv(v), operator, operator.out_structure()
-        )
-    except Exception:
-        return False
-    return True
-
-
 def is_empty(operator: AbstractLinearOperator) -> bool:
     """Whether `operator` has no rows or no columns. It is then the zero map, with no
     nonzero singular values, so it is vacuously a partial isometry of full rank (zero).
@@ -547,7 +525,7 @@ def partial_isometry_fast_path(
         return True
     if not (
         (is_partial_isometry(operator) or is_empty(operator))
-        and _adjoint_is_traceable(operator)
+        and adjoint_is_traceable(operator)
     ):
         return False
     # The solver's own checks -- e.g. that the operator is square, or carries the tags
