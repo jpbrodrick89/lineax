@@ -46,6 +46,7 @@ from .binary import (
     AddLinearOperator as AddLinearOperator,
     ComposedLinearOperator as ComposedLinearOperator,
 )
+from .congruence import CongruenceLinearOperator as CongruenceLinearOperator
 from .core import (
     FunctionLinearOperator as FunctionLinearOperator,
     JacobianLinearOperator as JacobianLinearOperator,

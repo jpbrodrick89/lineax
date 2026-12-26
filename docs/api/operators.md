@@ -93,3 +93,10 @@ These operators wrap another operator to attach extra information.
     options:
         members:
             - __init__
+
+## Congruences
+
+::: lineax.CongruenceLinearOperator
+    options:
+        members:
+            - __init__
