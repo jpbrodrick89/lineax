@@ -383,7 +383,9 @@ def null_space(
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use. Defaults to
         `AutoLinearSolver(well_posed=None)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
-    - `state`: as [`lineax.invert`][].
+    - `state`: as [`lineax.invert`][]. Some solvers do further work to find the basis,
+        so if you use it repeatedly then reuse the returned operator, rather than
+        calling this again with the same `state`.
 
     **Returns:**
 
@@ -417,7 +419,9 @@ def row_space(
         rank. If it may be rank-deficient then pass
         `AutoLinearSolver(well_posed=False)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
-    - `state`: as [`lineax.invert`][].
+    - `state`: as [`lineax.invert`][]. Some solvers do further work to find the basis,
+        so if you use it repeatedly then reuse the returned operator, rather than
+        calling this again with the same `state`.
 
     **Returns:**
 
