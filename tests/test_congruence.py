@@ -445,3 +445,29 @@ def test_composed_singular(getkey):
     # Likewise if `P` is tall.
     with pytest.raises(ValueError, match="cannot split"):
         lx.Composed(well_posed=True).init(congruence(m.psd(), m.dense(4, 2)), {})
+
+
+@pytest.mark.parametrize("inner_solver", (lx.Cholesky(), lx.SVD(), lx.CG(1e-10, 1e-10)))
+@pytest.mark.parametrize("shape", ((5, 3), (3, 5)))
+def test_normal_nontransposable(shape, inner_solver, getkey):
+    # Reverse-mode autodiff, and so transposition, does not support `lax.while_loop`.
+    matrix = _Make(getkey, jnp.float64).matrix(*shape)
+
+    def fn(x):
+        def body(carry):
+            i, out = carry
+            return i + 1, out.at[i].set(matrix[i] @ x)
+
+        init = (0, jnp.zeros(shape[0]))
+        return jax.lax.while_loop(lambda carry: carry[0] < shape[0], body, init)[1]
+
+    operator = lx.FunctionLinearOperator(fn, jax.eval_shape(lambda: matrix[0]))
+    vector = jr.normal(getkey(), (shape[0],))
+    solver = lx.Normal(inner_solver)
+    if isinstance(inner_solver, lx.CG):
+        # Raise an error rather than silently materialising the operator.
+        with pytest.raises(ValueError, match="Reverse-mode differentiation"):
+            lx.linear_solve(operator, vector, solver)
+    else:
+        solution = lx.linear_solve(operator, vector, solver).value
+        assert tree_allclose(solution, jnp.linalg.pinv(matrix) @ vector)
