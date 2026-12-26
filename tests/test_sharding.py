@@ -75,13 +75,18 @@ def _composed(matrix, vector):
     return lx.MatrixLinearOperator(matrix) @ lx.DiagonalLinearOperator(vector)
 
 
+def _congruence(matrix, vector):
+    diagonal = lx.DiagonalLinearOperator(vector)
+    return lx.CongruenceLinearOperator(diagonal, lx.MatrixLinearOperator(matrix))
+
+
 def _identity(matrix, vector):
     del matrix
     return lx.IdentityLinearOperator(jax.ShapeDtypeStruct(vector.shape, vector.dtype))
 
 
 @pytest.mark.parametrize(
-    "make_operator", (_pytree, _function, _add, _composed, _identity)
+    "make_operator", (_pytree, _function, _add, _composed, _congruence, _identity)
 )
 def test_operator(make_operator):
     def mv(matrix, vector):

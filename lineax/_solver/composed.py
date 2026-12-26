@@ -27,6 +27,7 @@ from jaxtyping import Array, PyTree
 from .._operator import (
     AbstractLinearOperator,
     ComposedLinearOperator,
+    CongruenceLinearOperator,
     conj,
     DivLinearOperator,
     IdentityLinearOperator,
@@ -101,6 +102,8 @@ class _Adjoint(AbstractDirectLinearSolver[AbstractLinearOperator]):
 
 _Chain: TypeAlias = list[AbstractLinearOperator]
 _Scaled: TypeAlias = MulLinearOperator | DivLinearOperator | NegLinearOperator
+# Pairs of an operator's adjoint, and that operator, which can share a factorisation.
+_Adjoints: TypeAlias = list[tuple[AbstractLinearOperator, AbstractLinearOperator]]
 
 
 def _is_isometry(operator: AbstractLinearOperator) -> bool:
@@ -158,25 +161,35 @@ def _can_split(chain: _Chain, rank: int) -> bool:
 
 def _flatten(
     operator: AbstractLinearOperator, rank: int
-) -> tuple[_Chain, list[_Scaled]]:
+) -> tuple[_Chain, list[_Scaled], _Adjoints]:
     """Flattens `operator` into a chain, along with the scaled operators that were
-    unwrapped to do so. An operator is only unwrapped if the result can be split, as
-    this loses its tags, and the order in which it is multiplied together.
+    unwrapped to do so, and the adjoints that it includes. An operator is only
+    unwrapped if the result can be split, as this loses its tags, and the order in which
+    it is multiplied together.
     """
+    whole = [operator], [], []
     if _keep_whole(operator):
-        return [operator], []
+        return whole
     if isinstance(operator, TaggedLinearOperator):
-        chain, scaled = _flatten(operator.operator, rank)
+        chain, scaled, adjoints = _flatten(operator.operator, rank)
     elif isinstance(operator, _Scaled):
-        chain, scaled = _flatten(operator.operator, rank)
+        chain, scaled, adjoints = _flatten(operator.operator, rank)
         scaled = [*scaled, operator]
     elif isinstance(operator, ComposedLinearOperator):
-        chain1, scaled1 = _flatten(operator.operator1, rank)
-        chain2, scaled2 = _flatten(operator.operator2, rank)
+        chain1, scaled1, adjoints1 = _flatten(operator.operator1, rank)
+        chain2, scaled2, adjoints2 = _flatten(operator.operator2, rank)
         chain, scaled = chain1 + chain2, scaled1 + scaled2
+        adjoints = adjoints1 + adjoints2
+    elif isinstance(operator, CongruenceLinearOperator):
+        chain1, scaled1, adjoints1 = _flatten(operator.P, rank)
+        chain2, scaled2, adjoints2 = _flatten(operator.operator, rank)
+        pairs = [(x.H, x) for x in reversed(chain1)]
+        chain = [x_h for x_h, _ in pairs] + chain2 + chain1
+        scaled = scaled1 + scaled2 + scaled1
+        adjoints = pairs + adjoints1 + adjoints2
     else:
-        return [operator], []
-    return (chain, scaled) if _can_split(chain, rank) else ([operator], [])
+        return whole
+    return (chain, scaled, adjoints) if _can_split(chain, rank) else whole
 
 
 def _cut(chain: _Chain, rank: int) -> list[_Chain]:
@@ -224,8 +237,12 @@ def _static_sign(operator: AbstractLinearOperator, rank: int) -> int | None:
 
 def _split(
     solver: "Composed", operator: AbstractLinearOperator
-) -> list[tuple[AbstractDirectLinearSolver, AbstractLinearOperator]]:
-    """Splits `operator` into a chain, along with the solver to use for each part."""
+) -> tuple[
+    list[tuple[AbstractDirectLinearSolver, AbstractLinearOperator]], dict[int, int]
+]:
+    """Splits `operator` into a chain, along with the solver to use for each part. Also
+    returns which parts are the adjoint of a later one, as a dictionary of indices.
+    """
     if solver.well_posed is True:
         if operator.in_size() != operator.out_size():
             raise ValueError(
@@ -234,10 +251,10 @@ def _split(
             )
         check_rank_compat(solver, operator)
     if max_rank(operator) == 0:
-        return [(_Adjoint(), operator)]  # The zero map.
+        return [(_Adjoint(), operator)], {}  # The zero map.
 
     rank = assumed_rank(solver, operator)
-    chain, scaled = _flatten(operator, rank)
+    chain, scaled, adjoints = _flatten(operator, rank)
     if not _can_split(chain, rank) and not _keep_whole(operator):
         kind, hint = (
             (
@@ -259,8 +276,12 @@ def _split(
     if scaled:
         # Give the scalars to a single core, whose solver then handles one that is zero.
         # If there are none, then use the identity: between the isometries and the
-        # coisometries, the size is the rank.
-        index = next((i for i, (_, core, _) in enumerate(pieces) if core), 0)
+        # coisometries, the size is the rank. Avoid cores that share a factorisation, as
+        # they no longer could.
+        shared = [x for pair in adjoints for x in pair]
+        cores = [i for i, (_, core, _) in enumerate(pieces) if core]
+        unshared = [i for i in cores if not any(pieces[i][1][0] is x for x in shared)]
+        index = next(iter(unshared + cores), 0)
         left, core, right = pieces[index]
         if core:
             x = _compose(core)
@@ -278,13 +299,21 @@ def _split(
     # is full rank, and is otherwise checked.
     rank_tag = RankRangeTag(*rank_range(operator))
     core_solver = AutoLinearSolver(solver.well_posed)
-    out = []
+    parts, cores = [], {}
     for left, core, right in pieces:
-        out.extend((_Adjoint(), x) for x in left)
+        parts.extend((_Adjoint(), x) for x in left)
         if core:
-            out.append((core_solver, TaggedLinearOperator(_compose(core), rank_tag)))
-        out.extend((_Adjoint(), x) for x in right)
-    return out
+            x = _compose(core)
+            cores[len(parts)] = x
+            parts.append((core_solver, TaggedLinearOperator(x, rank_tag)))
+        parts.extend((_Adjoint(), x) for x in right)
+    adjoint_of = {
+        i: j
+        for i, x_h in cores.items()
+        for j, x in cores.items()
+        if i < j and any(x_h is y_h and x is y for y_h, y in adjoints)
+    }
+    return parts, adjoint_of
 
 
 # `(parts, (nonsingular, sign))`. For each part, in the order that they are solved,
@@ -326,7 +355,8 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
     This can be much cheaper than multiplying the factors together, as it makes use of
     the structure of each one. For example if `L` and `U` are triangular, then `L @ U`
     takes two triangular solves; if `U` and `V` are tall, then the low-rank `U @ V.T`
-    takes two QR decompositions.
+    takes two QR decompositions. The `P` of a [`lineax.CongruenceLinearOperator`][] is
+    only factorised once.
 
     In general $(AB)^\\dagger \\neq B^\\dagger A^\\dagger$, so not every composition
     can be split. This solver splits
@@ -360,10 +390,18 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
         self, operator: AbstractLinearOperator, options: dict[str, Any]
     ) -> _ComposedState:
         del options
-        parts = tuple((s, s.init(x, {})) for s, x in _split(self, operator))
+        parts, adjoint_of = _split(self, operator)
+        # In reverse, as each part can only be the adjoint of a later one.
+        for i, (solver, x) in reversed(list(enumerate(parts))):
+            if i in adjoint_of:
+                state, _ = solver.conj(parts[adjoint_of[i]][1], {})
+                state, _ = solver.transpose(state, {})
+            else:
+                state = solver.init(x, {})
+            parts[i] = solver, state
         rank = assumed_rank(self, operator)
         nonsingular = rank == operator.in_size() == operator.out_size()
-        return parts, eqxi.Static((nonsingular, _static_sign(operator, rank)))
+        return tuple(parts), eqxi.Static((nonsingular, _static_sign(operator, rank)))
 
     def compute(
         self, state: _ComposedState, vector: PyTree[Array], options: dict[str, Any]
@@ -404,7 +442,7 @@ class Composed(AbstractDirectLinearSolver[_ComposedState]):
         states, static = state
 
         def fn(operator):
-            parts = _split(self, operator)
+            parts, _ = _split(self, operator)
             slogdets = [
                 slogdet(x, solver, state=solver_state)
                 for (solver, x), (_, solver_state) in zip(parts, states, strict=True)
