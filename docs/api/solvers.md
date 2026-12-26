@@ -34,6 +34,13 @@ If you're not sure what to use, then pick [`lineax.AutoLinearSolver`][] and it w
         members:
             - __init__
 
+---
+
+::: lineax.Composed
+    options:
+        members:
+            - __init__
+
 ## Least squares solvers
 
 These are capable of solving ill-posed linear problems.
