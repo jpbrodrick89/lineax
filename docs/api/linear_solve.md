@@ -47,7 +47,7 @@ Everything here can be differentiated, with respect to `C` as well.
 
     Derivatives just work for anything that does not depend on which orthonormal basis is used, like $x$ above or the projections $ZZ^\mathrm{H}$ and $YY^\mathrm{H}$ (for which this gives the [Golub-Pereyra](https://doi.org/10.1137/0710036) formula). Unlike when differentiating an SVD, they stay finite if singular values are repeated.
 
-    The derivative of a basis itself is a matter of convention, as any rotation of it is also a basis. We use the one that does not rotate it within the subspace: $Z^\mathrm{H} \dot{Z} = 0$ and $Y^\mathrm{H} \dot{Y} = 0$. (The exception is the row space of a wide operator with [`lineax.unitary_tag`][], for which $Y$ is simply $A^\mathrm{H}$.)
+    The derivative of a basis itself is a matter of convention, as any rotation of it is also a basis. We use the one that does not rotate it within the subspace: $Z^\mathrm{H} \dot{Z} = 0$ and $Y^\mathrm{H} \dot{Y} = 0$.
 
 ::: lineax.null_space
 

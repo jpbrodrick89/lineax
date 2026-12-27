@@ -134,6 +134,8 @@ def _keep_undefined(v: Any, ct: Any) -> Any:
 
 def _adjoint_pinv(operator, state, vector, options, solver):
     """`(A⁺)ᴴ v`, as the solve against `Aᴴ` reusing the factorisation of `A`."""
+    if state is sentinel:
+        return operator.mv(vector)  # Orthonormal rows, so `A⁺ = Aᴴ`.
     state, options = adjoint_state(operator, solver, state, options)
     return linear_solve(
         operator.H, vector, solver, state=state, options=options, throw=True
@@ -318,10 +320,13 @@ def _basis(
         and _is_flat(operator.out_structure())
         and partial_isometry_fast_path(solver, operator, options)
     ):
-        # Wide, with orthonormal rows, which are already a basis of the row space.
-        return operator.H
-    state = resolve_state(operator, solver, state, options)
-    basis = solver.basis(state, options, space)
+        # Wide, with orthonormal rows, which are already a basis of the row space. So
+        # there is no need for a state: solves with a partial isometry do not use one.
+        state = sentinel
+        basis = operator.H
+    else:
+        state = resolve_state(operator, solver, state, options)
+        basis = solver.basis(state, options, space)
     if basis is None:
         raise NotImplementedError(
             f"`{type(solver).__name__}` does not provide a basis for the {space} space "

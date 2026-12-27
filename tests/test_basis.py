@@ -535,6 +535,20 @@ def test_unitary_skips_solver(dtype, getkey):
     np.testing.assert_allclose(out, ref, atol=1e-10)
     np.testing.assert_allclose(t_out, t_ref, atol=1e-10)
 
+    # The basis is `Aᴴ`, but its derivative is not: it does not rotate the basis within
+    # the row space, as for any other. This does not need the solver either.
+    def basis(q, adjoint):
+        operator = lx.MatrixLinearOperator(q.conj().T, lx.unitary_tag)
+        y = lx.row_space(operator, NoFactorise())
+        return (y.H if adjoint else y).as_matrix()
+
+    y, t_y = jax.jvp(lambda q: basis(q, False), (q,), (t_x,))
+    np.testing.assert_allclose(y, q)
+    np.testing.assert_allclose(y.conj().T @ t_y, jnp.zeros((3, 3)), atol=1e-10)
+    np.testing.assert_allclose(t_y, t_x - q @ (q.conj().T @ t_x), atol=1e-10)
+    _, t_y_adjoint = jax.jvp(lambda q: basis(q, True), (q,), (t_x,))
+    np.testing.assert_allclose(t_y_adjoint, t_y.conj().T, atol=1e-10)
+
 
 @pytest.mark.parametrize("space", _spaces)
 def test_truncated_derivative_raises(space, getkey):
