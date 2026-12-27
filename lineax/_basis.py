@@ -169,10 +169,10 @@ def _basis_mv_jvp(space: _Space, primals, tangents):
     check_truncated_derivative(solver, operator)
     t_operator = linearise(TangentLinearOperator(operator, t_operator))
 
-    def pinv(v):  # A⁺ v
+    def solve(v):  # A⁺ v
         return linear_solve(operator, v, solver, state=state, options=options).value
 
-    def adjoint_pinv(v):  # (A⁺)ᴴ v
+    def adjoint_solve(v):  # (A⁺)ᴴ v
         if partial_isometry_fast_path(solver, operator, options):
             # `A⁺ = Aᴴ`. There may not be a state to get the adjoint of: see `_basis`.
             return operator.mv(v)
@@ -184,20 +184,20 @@ def _basis_mv_jvp(space: _Space, primals, tangents):
     if space == "null":
         if adjoint:
             # (Żᴴ) v = -Zᴴ A'ᴴ (A⁺)ᴴ v
-            w = adjoint_pinv(vector)
+            w = adjoint_solve(vector)
             term = (-(bind(t_operator.H.mv(w), options, solver, True) ** ω)).ω
         else:
             # Ż v = -A⁺ A' (Zv)
-            term = (-(pinv(t_operator.mv(out)) ** ω)).ω
+            term = (-(solve(t_operator.mv(out)) ** ω)).ω
     else:
         if adjoint:
             # (Ẏᴴ) v = Yᴴ A⁺ A' (I - YYᴴ) v
             residual = (vector**ω - bind(out, options, solver, False) ** ω).ω
-            w = pinv(t_operator.mv(residual))
+            w = solve(t_operator.mv(residual))
             term = bind(w, options, solver, True)
         else:
             # Ẏ v = (I - YYᴴ) A'ᴴ (A⁺)ᴴ (Yv)
-            w = adjoint_pinv(out)
+            w = adjoint_solve(out)
             u = t_operator.H.mv(w)
             yyu = bind(bind(u, options, solver, True), options, solver, False)
             term = (u**ω - yyu**ω).ω
