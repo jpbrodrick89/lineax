@@ -364,11 +364,9 @@ def null_space(
 
     - `operator`: a linear operator.
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
-        [`lineax.Normal`][] wrapping one. (If `operator` is wide then `lineax.Normal`
-        is only for operators that may be rank-deficient, so needs an inner solver that
-        supports these, e.g. [`lineax.HEVD`][]. It is faster if a low rank is declared,
-        e.g. with [`lineax.MaxRankTag`][].) Defaults to
-        `AutoLinearSolver(well_posed=None)`.
+        [`lineax.Normal`][] wrapping one. (The latter only supports a wide `operator` if
+        it may be rank-deficient. Declaring a low rank then makes it faster.) Defaults
+        to `AutoLinearSolver(well_posed=None)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
     - `state`: as [`lineax.invert`][]. Some solvers do further work to find the basis,
         so if you use it repeatedly then reuse the returned operator, rather than
@@ -402,11 +400,9 @@ def row_space(
 
     - `operator`: a linear operator.
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
-        [`lineax.Normal`][] wrapping one. (If `operator` is wide then `lineax.Normal`
-        is only for operators that may be rank-deficient, so needs an inner solver that
-        supports these, e.g. [`lineax.HEVD`][]. It is faster if a low rank is declared,
-        e.g. with [`lineax.MaxRankTag`][].) Defaults to
-        `AutoLinearSolver(well_posed=None)`, which assumes that `operator` has full
+        [`lineax.Normal`][] wrapping one. (The latter only supports a wide `operator` if
+        it may be rank-deficient. Declaring a low rank then makes it faster.) Defaults
+        to `AutoLinearSolver(well_posed=None)`, which assumes that `operator` has full
         rank. If it may be rank-deficient then pass
         `AutoLinearSolver(well_posed=False)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
