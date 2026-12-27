@@ -27,20 +27,18 @@ import equinox as eqx
 import equinox.internal as eqxi
 import jax
 import jax.interpreters.ad as ad
-import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from equinox.internal import ω
 from jaxtyping import Array, ArrayLike, PyTree
 
 from ._custom_types import sentinel
-from ._misc import strip_weak_dtype, to_shapedarray, to_struct
+from ._misc import filter_stop_gradient, strip_weak_dtype, to_shapedarray, to_struct
 from ._operator import (
     AbstractLinearOperator,
     FunctionLinearOperator,
     IdentityLinearOperator,
     in_dtype,
-    is_hermitian,
     is_unitary,
     linearise,
     TangentLinearOperator,
@@ -48,10 +46,13 @@ from ._operator import (
 from ._solve import (
     AbstractDirectLinearSolver,
     AbstractLinearSolver,
+    adjoint_state,
     assumed_full_rank,
     check_truncated_derivative,
     linear_solve,
+    nondifferentiable_inputs,
     partial_isometry_fast_path,
+    resolve_state,
 )
 from ._solver import AutoLinearSolver, Normal
 from ._tags import partial_isometry_tag, unitary_tag
@@ -130,17 +131,9 @@ def _keep_undefined(v: Any, ct: Any) -> Any:
 
 def _adjoint_pinv(operator, state, vector, options, solver):
     """`(A⁺)ᴴ v`, as the solve against `Aᴴ` reusing the factorisation of `A`."""
-    if is_hermitian(operator):
-        adjoint_state, adjoint_options = state, options
-    else:
-        adjoint_state, adjoint_options = solver.conj(*solver.transpose(state, options))
+    state, options = adjoint_state(operator, solver, state, options)
     return linear_solve(
-        operator.H,
-        vector,
-        solver,
-        state=adjoint_state,
-        options=adjoint_options,
-        throw=True,
+        operator.H, vector, solver, state=state, options=options, throw=True
     ).value
 
 
@@ -324,15 +317,7 @@ def _basis(
     ):
         # Wide, with orthonormal rows, which are already a basis of the row space.
         return operator.H
-    if state is sentinel:
-        dynamic_operator, static_operator = eqx.partition(operator, eqx.is_array)
-        stopped_operator = eqx.combine(
-            lax.stop_gradient(dynamic_operator), static_operator
-        )
-        state = solver.init(stopped_operator, options)
-    dynamic_state, static_state = eqx.partition(state, eqx.is_array)
-    state = eqx.combine(lax.stop_gradient(dynamic_state), static_state)
-
+    state = resolve_state(operator, solver, state, options)
     basis = solver.basis(state, options, space)
     if basis is None:
         raise NotImplementedError(
@@ -340,11 +325,8 @@ def _basis(
             "of this operator."
         )
     # As for the state: the derivatives come from the operator.
-    dynamic_basis, static_basis = eqx.partition(basis, eqx.is_array)
-    basis = eqx.combine(lax.stop_gradient(dynamic_basis), static_basis)
-
-    options = eqxi.nondifferentiable(options, name=f"`{name}(..., options=...)`")
-    solver = eqxi.nondifferentiable(solver, name=f"`{name}(..., solver=...)`")
+    basis = filter_stop_gradient(basis)
+    options, solver = nondifferentiable_inputs(f"{space}_space", options, solver)
 
     def mv(vector: PyTree[ArrayLike]) -> PyTree[Array]:
         return _bind(space, operator, state, basis, vector, options, solver, False)
