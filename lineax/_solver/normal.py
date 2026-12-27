@@ -21,14 +21,24 @@ from jaxtyping import Array, PyTree
 from .._operator import (
     AbstractLinearOperator,
     conj,
+    is_unitary,
     linearise,
     materialise,
+    matmat,
     TaggedLinearOperator,
 )
 from .._solution import RESULTS
 from .._tags import positive_semidefinite_tag
 from .base import AbstractDirectLinearSolver, AbstractLinearSolver
-from .misc import check_rank_compat, without_y0
+from .misc import (
+    check_rank_compat,
+    flat_basis,
+    pack_structures,
+    ravel_columns,
+    transpose_packed_structures,
+    without_y0,
+)
+from .ormqr import ormqr
 from .randomised import AbstractSketchingSolver
 
 
@@ -257,16 +267,65 @@ class Normal(
                 f"{type(self.inner_solver).__name__}. Use a direct solver such as "
                 "`lx.HEVD()`."
             )
-        inner_state, tall, _, inner_options = state
-        if not tall.value:
+        inner_state, tall, operator_conj_transpose, inner_options = state
+        inner_basis = lambda space: self.inner_solver.basis(  # pyright: ignore[reportAttributeAccessIssue]
+            inner_state, inner_options, space
+        )
+        if tall.value:
+            # `AᴴA` has the same row space and null space as `A`.
+            return inner_basis(space)
+
+        # We have factorised `AAᴴ`, whose row space is the range of `A`. If `U` is a
+        # basis for that, then the columns of `AᴴU` span the row space of `A`.
+        # Orthonormalise them with a QR decomposition, whose other columns span the null
+        # space.
+        #
+        # This is only worth it if `U` has few columns. (If the rows are independent
+        # then `U` is square, or `None`.) The normal equations could orthonormalise them
+        # instead, e.g. as `Aᴴ U Λ^(-1/2)`, but not to machine precision, as they square
+        # the condition number.
+        u = inner_basis("row")
+        size = operator_conj_transpose.in_size()
+        if u is None or u.in_size() >= size:
+            # This is also raised for e.g. the column space of a tall operator, when
+            # found from its adjoint, so give advice that is the same for both.
             raise ValueError(
-                "`lineax.Normal` does not provide a basis for the row space or null "
-                "space of a wide operator `A`: it factorises `A @ A.H`, which only "
-                "describes the range of `A`. Use `lineax.QR` if the operator has "
-                "independent rows, or else `lineax.SVD`."
+                "`lineax.Normal` factorises the smaller of `A @ A.H` and `A.H @ A`. "
+                "To get this basis from that (e.g. for the row space or null space of "
+                "a wide operator, or the column space of a tall one) also needs a QR "
+                "decomposition, so is only supported if the operator is declared to be "
+                "rank-deficient, when that is small. If the operator is rank-deficient "
+                "then either declare a bound on its rank, e.g. with "
+                f"`lineax.MaxRankTag(r)` for some `r < {size}`, or use `lineax.SVD`. "
+                "If it is full rank then use `lineax.QR`."
             )
-        # `AᴴA` has the same row space and null space as `A`.
-        return self.inner_solver.basis(inner_state, inner_options, space)  # pyright: ignore[reportAttributeAccessIssue]
+        k = u.in_size()
+        u_columns = matmat(u, jnp.eye(k, dtype=u.in_structure().dtype))
+        vectors = ravel_columns(matmat(operator_conj_transpose, u_columns))
+        n, _ = vectors.shape
+        if is_unitary(u):
+            lo, mask = k, None
+        else:
+            # Some columns may be zero, as the rank is only known at runtime. Put these
+            # last, as otherwise the leading columns of `Q` do not span the others.
+            is_kept = jnp.any(ravel_columns(u_columns) != 0, axis=0)
+            order = jnp.argsort(jnp.invert(is_kept))
+            vectors, is_kept = vectors[:, order], is_kept[order]
+            lo, mask = 0, is_kept
+            if space == "null":
+                mask = jnp.concatenate([jnp.invert(is_kept), jnp.ones(n - k, bool)])
+        start, stop = (0, k) if space == "row" else (lo, n)
+        h, taus = jnp.linalg.qr(vectors, mode="raw")  # pyright: ignore
+        a = h.T
+
+        def synthesis(c):
+            z = jnp.pad(c, (start, n - stop))
+            return ormqr(a, taus, z[:, None], left=True, transpose=False)[:, 0]
+
+        packed_structures = transpose_packed_structures(
+            pack_structures(operator_conj_transpose)
+        )
+        return flat_basis(synthesis, stop - start, a.dtype, packed_structures, mask)
 
 
 Normal.__init__.__doc__ = """**Arguments:**

@@ -80,6 +80,8 @@ def _cases(getkey, dtype):
         (tall, matrix(tall), lx.Normal(lx.Cholesky()), 3),
         (low, matrix(low), lx.Normal(lx.HEVD()), 2),
         (low, matrix(low, lx.RankTag(2)), lx.Normal(lx.HEVD()), 2),
+        (wide_low, matrix(wide_low, lx.MaxRankTag(3)), lx.Normal(lx.HEVD()), 2),
+        (wide_low, matrix(wide_low, lx.RankTag(2)), lx.Normal(lx.SVD()), 2),
         (wide_low, matrix(wide_low), lx.SVD(), 2),
         (wide_low, matrix(wide_low, lx.RankTag(2)), lx.SVD(), 2),
         (wide_low, matrix(wide_low), lx.AutoLinearSolver(well_posed=False), 2),
@@ -125,6 +127,8 @@ def _case_ids():
         "normal-full",
         "normal-low-rank",
         "normal-rank",
+        "normal-wide-max-rank",
+        "normal-wide-rank",
         "svd-wide",
         "svd-wide-rank",
         "auto-wide-low-rank",
@@ -495,12 +499,41 @@ def test_pytree_domain(getkey):
 
 @pytest.mark.parametrize("space", _spaces)
 def test_normal_raises(space, getkey):
-    low = _low_rank(getkey, 6, 4, 2, jnp.float64)
-    with pytest.raises(ValueError, match="wide operator"):
-        _basis_fns[space](lx.MatrixLinearOperator(low.T), lx.Normal(lx.HEVD()))
+    """`Normal` is used to avoid a QR decomposition of the operator, so does not do one
+    as large as that."""
+    fn = _basis_fns[space]
+    low = _low_rank(getkey, 4, 6, 2, jnp.float64)
+    wide = jr.normal(getkey(), (3, 6))
+    for matrix, tags, solver in (
+        (low, (), lx.Normal(lx.HEVD())),
+        (low, lx.MinRankTag(1), lx.Normal(lx.HEVD())),
+        (wide, lx.full_rank_tag, lx.Normal(lx.HEVD())),
+        (wide, (), lx.Normal(lx.Cholesky())),
+    ):
+        operator = lx.MatrixLinearOperator(matrix, tags)
+        with pytest.raises(ValueError, match="also needs a QR"):
+            fn(operator, solver)
     with pytest.raises(TypeError, match="direct inner solver"):
-        solver = lx.Normal(lx.LSMR(1e-8, 1e-8))
-        _basis_fns[space](lx.MatrixLinearOperator(low), solver)
+        fn(lx.MatrixLinearOperator(low), lx.Normal(lx.LSMR(1e-8, 1e-8)))
+
+
+@pytest.mark.parametrize("inner_solver", (lx.HEVD(), lx.SVD(), lx.RandomisedHEVD()))
+@pytest.mark.parametrize("dtype", _dtypes)
+def test_normal_four_subspaces(inner_solver, dtype, getkey):
+    """One state gives the row and null spaces of both `A` and `Aᴴ`, including if the
+    declared bound is above the rank."""
+    solver = lx.Normal(inner_solver)
+    for shape in ((7, 5), (5, 7)):
+        matrix = _low_rank(getkey, *shape, 2, dtype)
+        operator = lx.MatrixLinearOperator(matrix, lx.MaxRankTag(3))
+        state = solver.init(operator, {})
+        state_adjoint, options = solver.conj(*solver.transpose(state, {}))
+        for space, fn in _basis_fns.items():
+            for op, st in ((operator, state), (operator.H, state_adjoint)):
+                z = fn(op, solver, state=st, options=options).as_matrix()
+                np.testing.assert_allclose(
+                    z @ z.conj().T, _projector(op.as_matrix(), space), atol=1e-8
+                )
 
 
 def test_invalid_inputs(getkey):
@@ -571,6 +604,7 @@ def _ad_cases(getkey, dtype):
         (low, (), lx.SVD()),
         (low, (lx.RankTag(2),), lx.SVD()),
         (low, (), lx.Normal(lx.HEVD())),
+        (wide_low, (lx.MaxRankTag(2),), lx.Normal(lx.HEVD())),
         (wide_low, (), lx.SVD()),
         (wide_low, (lx.MaxRankTag(2),), lx.RandomisedSVD(oversample=0)),
         (hpsd, (lx.positive_semidefinite_tag,), lx.HEVD()),
@@ -582,6 +616,7 @@ _ad_ids = [
     "svd-masked",
     "svd-exact",
     "normal",
+    "normal-wide",
     "svd-wide",
     "randomised-svd",
     "hevd",

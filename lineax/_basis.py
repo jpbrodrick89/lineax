@@ -382,7 +382,8 @@ def null_space(
 
     - `operator`: a linear operator.
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
-        [`lineax.Normal`][] wrapping one if `operator` is not wide. Defaults to
+        [`lineax.Normal`][] wrapping one (if `operator` is wide, then only if it is
+        declared to be rank-deficient). Defaults to
         `AutoLinearSolver(well_posed=None)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
     - `state`: as [`lineax.invert`][]. Some solvers do further work to find the basis,
@@ -417,7 +418,8 @@ def row_space(
 
     - `operator`: a linear operator.
     - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
-        [`lineax.Normal`][] wrapping one if `operator` is not wide. Defaults to
+        [`lineax.Normal`][] wrapping one (if `operator` is wide, then only if it is
+        declared to be rank-deficient). Defaults to
         `AutoLinearSolver(well_posed=None)`, which assumes that `operator` has full
         rank. If it may be rank-deficient then pass
         `AutoLinearSolver(well_posed=False)`.
