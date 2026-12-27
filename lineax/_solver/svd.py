@@ -33,17 +33,16 @@ from .._operator import (
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
-    flat_basis,
     max_rank_message,
     min_rank_message,
     pack_structures,
     PackedStructures,
     ravel_columns,
     ravel_vector,
+    spectral_basis,
     transpose_packed_structures,
     unravel_solution,
 )
-from .ormqr import ormqr
 from .randomised import (
     AbstractSketchingSolver,
     adjoint_matmat,
@@ -56,8 +55,7 @@ from .randomised import (
 # With a smaller `target_rank`, `hi` is that instead, and `lo` is 0 if it was larger.
 # `compute` uses only the leading `hi` singular components, and when `lo == hi` every
 # one of those is known to lie above the rcond cutoff, so it skips masking. The trailing
-# components are kept, so that e.g. a null space remains recoverable (but not from a
-# sketch, which has too few).
+# components are kept, for the null space.
 _SVDState: TypeAlias = tuple[
     tuple[Array, Array, Array], eqxi.Static[tuple[int, int]], PackedStructures
 ]
@@ -205,57 +203,18 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
     ) -> AbstractLinearOperator | None:
         del options
         (u, s, vt), ranks, packed_structures = state
-        lo, hi = ranks.value
         m, _ = u.shape
-        k, n = vt.shape
-        # The null space also holds everything orthogonal to the rows of `vt`.
-        complement = space == "null" and k < n
-        if complement and not isinstance(self, SVD):
-            raise ValueError(
-                f"lineax.{type(self).__name__}: the null space is not available from a "
-                "sketch, which only holds as many right singular vectors as it has "
-                "random probes; use `lineax.SVD` instead."
-            )
-        # The singular values are descending, so the first `rank` right singular vectors
-        # span the row space, and the rest span the null space. We only know statically
-        # that `lo <= rank <= hi`, so take every vector that might be in the subspace.
-        columns = slice(None, hi) if space == "row" else slice(lo, None)
-        if lo == hi:
-            mask = None  # The rank is known, and was checked in `init`.
-        else:
-            # Zero out those that are not, using the same cutoff as `compute`.
-            mask = s > resolve_rcond(self.rcond, n, m, s.dtype) * s[0]
-            if space == "null":
-                mask = jnp.invert(mask)
-            mask = mask[columns]
-        v = vt[columns].conj().T
-        num_v = v.shape[1]
-
-        if not complement:
-            return flat_basis(
-                lambda c: jnp.matmul(v, c, precision=lax.Precision.HIGHEST),
-                num_v,
-                v.dtype,
-                packed_structures,
-                mask,
-            )
-
-        # The first `k` columns of the `n x n` unitary `Q`, from a QR decomposition of
-        # `vtᴴ`, span the same space as the rows of `vt`. So its other `n - k` columns
-        # are the rest of the basis, whatever the rank. They are applied without forming
-        # them, unlike with `full_matrices=True`, which needs `n²` memory.
-        h, taus = jnp.linalg.qr(vt.conj().T, mode="raw")  # pyright: ignore
-        a = h.T
-        if mask is not None:
-            mask = jnp.concatenate([mask, jnp.ones(n - k, dtype=bool)])
-
-        def synthesis(c):
-            c_v, c_q = c[:num_v], c[num_v:]
-            z = jnp.pad(c_q, (k, 0))
-            qz = ormqr(a, taus, z[:, None], left=True, transpose=False)[:, 0]
-            return jnp.matmul(v, c_v, precision=lax.Precision.HIGHEST) + qz
-
-        return flat_basis(synthesis, num_v + n - k, v.dtype, packed_structures, mask)
+        _, n = vt.shape
+        # The same cutoff as `compute`. (There may be no singular values.)
+        kept = s > resolve_rcond(self.rcond, n, m, s.dtype) * jnp.max(s, initial=0)
+        return spectral_basis(
+            vt.conj().T,
+            kept,
+            ranks.value,
+            is_sorted=True,
+            space=space,
+            packed_structures=packed_structures,
+        )
 
     def assume_full_rank(self):
         return False

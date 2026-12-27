@@ -37,13 +37,13 @@ from .._operator import (
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
-    flat_basis,
     max_rank_message,
     min_rank_message,
     pack_structures,
     PackedStructures,
     ravel_columns,
     ravel_vector,
+    spectral_basis,
     unravel_solution,
 )
 from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
@@ -54,9 +54,7 @@ from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
 # `compute` uses only the leading `hi` eigenpairs (when `hi` is less than the number of
 # eigenpairs, `init` orders them by descending magnitude so that these are a leading
 # slice), and when `lo == hi` every one of those is known to lie above the rcond cutoff,
-# so it skips masking. The trailing eigenpairs are kept: when there are as many
-# eigenpairs as the size of the operator (`v` is square), they span its null space. A
-# sketch has fewer, so the null space cannot be recovered from it.
+# so it skips masking. The trailing eigenpairs are kept, for the null space.
 _HEVDState: TypeAlias = tuple[
     tuple[Array, Array], eqxi.Static[tuple[int, int]], PackedStructures
 ]
@@ -230,39 +228,19 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
     ) -> AbstractLinearOperator | None:
         del options
         (w, v), ranks, packed_structures = state
-        lo, hi = ranks.value
         n, k = v.shape
-        if space == "null" and k < n:
-            raise ValueError(
-                f"lineax.{type(self).__name__}: the null space is not available "
-                "from a sketch, which only holds as many eigenvectors as it has "
-                "random probes; use `lineax.HEVD` instead."
-            )
-        # As `SVD.basis`: take every eigenvector that might be in the subspace, and zero
-        # out those that are not. One difference is that `init` only sorts the
-        # eigenvalues by descending magnitude if `hi < k`. If not, then any of the
-        # eigenvectors might be in the null space (unless `lo == k`, when it is empty).
-        if space == "row":
-            columns = slice(None, hi)
-        elif hi < k or lo == k:
-            columns = slice(lo, None)
-        else:
-            columns = slice(None)
-        if lo == hi:
-            mask = None
-        else:
-            abs_w = jnp.abs(w)
-            mask = abs_w > resolve_rcond(self.rcond, n, n, w.dtype) * jnp.max(abs_w)
-            if space == "null":
-                mask = jnp.invert(mask)
-            mask = mask[columns]
-        v = v[:, columns]
-        return flat_basis(
-            lambda c: jnp.matmul(v, c, precision=lax.Precision.HIGHEST),
-            v.shape[1],
-            v.dtype,
-            packed_structures,
-            mask,
+        _, hi = ranks.value
+        # The same cutoff as `compute`. (There may be no eigenvalues.)
+        abs_w = jnp.abs(w)
+        rcond = resolve_rcond(self.rcond, n, n, w.dtype)
+        kept = abs_w > rcond * jnp.max(abs_w, initial=0)
+        return spectral_basis(
+            v,
+            kept,
+            ranks.value,
+            is_sorted=hi < k,  # `init` only orders the eigenpairs if so.
+            space=space,
+            packed_structures=packed_structures,
         )
 
     def assume_full_rank(self):

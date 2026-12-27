@@ -16,10 +16,11 @@ import math
 import typing
 import warnings
 from collections.abc import Callable
-from typing import Any, NewType, TYPE_CHECKING
+from typing import Any, Literal, NewType, TYPE_CHECKING
 
 import equinox.internal as eqxi
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
@@ -34,6 +35,7 @@ from .._operator import (
     max_rank,
 )
 from .._tags import partial_isometry_tag, unitary_tag
+from .ormqr import ormqr
 
 
 if TYPE_CHECKING:
@@ -226,3 +228,68 @@ def flat_basis(
 
     tags = unitary_tag if mask is None else partial_isometry_tag
     return FunctionLinearOperator(mv, jax.ShapeDtypeStruct((k,), dtype), tags)
+
+
+def spectral_basis(
+    v: Shaped[Array, "n k"],
+    kept: Bool[Array, " k"],
+    ranks: tuple[int, int],
+    is_sorted: bool,
+    space: Literal["row", "null"],
+    packed_structures: PackedStructures,
+) -> AbstractLinearOperator:
+    """The basis for the row space or null space of an operator, from orthonormal
+    columns `v`, of which those that are `kept` span its row space.
+
+    `ranks` is the static `(lo, hi)`, where `compute` uses at most `hi` of the columns,
+    and at least `lo` are kept. If `is_sorted` then the kept ones come first, and
+    `compute` uses only the leading `hi`. Otherwise `hi` must be `k`.
+    """
+    n, k = v.shape
+    lo, hi = ranks
+    # We only know statically that `lo <= rank <= hi`, so take every column that might
+    # be in the subspace, and zero out those that are not.
+    if space == "row":
+        columns = slice(None, hi)
+    elif is_sorted or lo == k:
+        columns = slice(lo, None)
+    else:
+        columns = slice(None)
+    if lo == hi:
+        mask = None  # The rank is known, and was checked in `init`.
+    else:
+        # With a smaller `target_rank`, there may be columns above the cutoff that
+        # `compute` still does not use. They are in the null space of the approximation
+        # that it solves with.
+        mask = kept & (jnp.arange(k) < hi)
+        if space == "null":
+            mask = jnp.invert(mask)
+        mask = mask[columns]
+    basis = v[:, columns]
+    num_basis = basis.shape[1]
+
+    if space == "row" or k == n:
+        return flat_basis(
+            lambda c: jnp.matmul(basis, c, precision=lax.Precision.HIGHEST),
+            num_basis,
+            v.dtype,
+            packed_structures,
+            mask,
+        )
+
+    # The null space also holds everything orthogonal to `v`. The first `k` columns of
+    # the `n x n` unitary `Q`, from a QR decomposition of `v`, span the same space as
+    # `v`. So its other `n - k` columns are the rest of the basis, whatever the rank.
+    # They are applied without forming them, as that would need `n²` memory.
+    h, taus = jnp.linalg.qr(v, mode="raw")  # pyright: ignore
+    a = h.T
+    if mask is not None:
+        mask = jnp.concatenate([mask, jnp.ones(n - k, dtype=bool)])
+
+    def synthesis(c):
+        c_v, c_q = c[:num_basis], c[num_basis:]
+        z = jnp.pad(c_q, (k, 0))
+        qz = ormqr(a, taus, z[:, None], left=True, transpose=False)[:, 0]
+        return jnp.matmul(basis, c_v, precision=lax.Precision.HIGHEST) + qz
+
+    return flat_basis(synthesis, num_basis + n - k, v.dtype, packed_structures, mask)

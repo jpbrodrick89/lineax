@@ -241,16 +241,31 @@ def test_max_rank_undershoot_raises(getkey):
 
 @pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
 def test_randomised_sketch(solver_cls, getkey):
-    # A sketch smaller than the operator still holds its range, but not its null space.
-    factor = jr.normal(getkey(), (5, 3))
+    # A sketch may hold fewer vectors than the size of the operator.
+    factor = jr.normal(getkey(), (6, 3))
     matrix = factor @ jnp.diag(jnp.array([2.0, -1.0, 3.0])) @ factor.T
     operator = lx.MatrixLinearOperator(matrix, (lx.hermitian_tag, lx.MaxRankTag(3)))
-    solver = solver_cls(oversample=0)
-    z = lx.row_space(operator, solver).as_matrix()
-    assert z.shape == (5, 3)
-    np.testing.assert_allclose(z @ z.T, _projector(matrix, "row"), atol=1e-8)
-    with pytest.raises(ValueError, match="sketch"):
-        lx.null_space(operator, solver)
+    for oversample in (0, 1):
+        solver = solver_cls(oversample=oversample)
+        for space, size in (("row", 3), ("null", 6)):
+            z = _basis_fns[space](operator, solver).as_matrix()
+            assert z.shape == (6, size)
+            np.testing.assert_allclose(z @ z.T, _projector(matrix, space), atol=1e-8)
+
+
+@pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
+@pytest.mark.parametrize("tags", ((), (lx.full_rank_tag,)))
+@pytest.mark.parametrize("oversample", (0, 1, 3))
+def test_truncated_spaces_are_complementary(solver_cls, tags, oversample, getkey):
+    """With a smaller `target_rank`, both are for the approximation that the solver
+    uses, so the directions that it drops are in its null space."""
+    matrix = jr.normal(getkey(), (5, 5))
+    operator = lx.MatrixLinearOperator(matrix + matrix.T, (lx.hermitian_tag, *tags))
+    solver = solver_cls(target_rank=2, oversample=oversample)
+    row = lx.row_space(operator, solver).as_matrix()
+    null = lx.null_space(operator, solver).as_matrix()
+    np.testing.assert_allclose(jnp.trace(row @ row.T), 2, atol=1e-10)
+    np.testing.assert_allclose(row @ row.T + null @ null.T, jnp.eye(5), atol=1e-10)
 
 
 def test_trivial_subspaces(getkey):
@@ -540,11 +555,12 @@ def _ad_cases(getkey, dtype):
         (low, (), lx.SVD()),
         (low, (lx.RankTag(2),), lx.SVD()),
         (wide_low, (), lx.SVD()),
+        (wide_low, (lx.MaxRankTag(2),), lx.RandomisedSVD(oversample=0)),
         (hpsd, (lx.positive_semidefinite_tag,), lx.HEVD()),
     ]
 
 
-_ad_ids = ["qr-wide", "svd-masked", "svd-exact", "svd-wide", "hevd"]
+_ad_ids = ["qr-wide", "svd-masked", "svd-exact", "svd-wide", "randomised-svd", "hevd"]
 
 
 def _functional(space, tags, solver, u, v):
