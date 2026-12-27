@@ -159,14 +159,14 @@ def assumed_full_rank(
     guarantee that it is, or the solver assumes so and they do not rule it out. Always
     `False` if the solver truncates the operator to a lower rank.
     """
-    if _truncated_rank(solver, operator) is not None:
+    if truncated_rank(solver, operator) is not None:
         return False
     dim_bound = min(operator.in_size(), operator.out_size())
     rank = max_rank(operator) if solver.assume_full_rank() else min_rank(operator)
     return rank == dim_bound
 
 
-def _truncated_rank(
+def truncated_rank(
     solver: AbstractLinearSolver, operator: AbstractLinearOperator
 ) -> int | None:
     """If `solver` keeps fewer components than `operator` may have on purpose, i.e. if
@@ -175,7 +175,7 @@ def _truncated_rank(
     """
     if isinstance(solver, Normal):
         # Its inner operator, `AᴴA` or `AAᴴ`, has the same rank as `A`.
-        return _truncated_rank(solver.inner_solver, operator)
+        return truncated_rank(solver.inner_solver, operator)
     if (
         isinstance(solver, AbstractSketchingSolver)
         and solver.target_rank is not None
@@ -191,7 +191,7 @@ def check_truncated_derivative(
     """Raises if `solver` solves with a lower-rank approximation of `operator`. Called
     for derivatives with respect to `operator`.
     """
-    if _truncated_rank(solver, operator) is not None:
+    if truncated_rank(solver, operator) is not None:
         raise NotImplementedError(
             "Derivatives with respect to the operator are not supported for a solver "
             "with a `target_rank` below the declared rank of the operator: those of "
@@ -581,7 +581,7 @@ def partial_isometry_fast_path(
     operator is semidefinite and the solver assumes it is full rank: a nonsingular
     semidefinite partial isometry can only be `±I`.
     """
-    if _truncated_rank(solver, operator) is not None:
+    if truncated_rank(solver, operator) is not None:
         # It solves with a lower-rank approximation, not the pseudoinverse.
         return False
     if isinstance(operator, IdentityLinearOperator):
@@ -814,7 +814,7 @@ def invert(
         # The pseudoinverse of a rank-deficient triangular operator is generally not
         # triangular.
         tags -= {lower_triangular_tag, upper_triangular_tag}
-    rank = _truncated_rank(solver, operator)
+    rank = truncated_rank(solver, operator)
     if rank is not None:
         # The pseudoinverse of a lower-rank approximation of `operator` need not share
         # the properties of `operator`, e.g. its rank, or being triangular. It has at

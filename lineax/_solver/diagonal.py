@@ -28,8 +28,10 @@ from .._operator import (
     has_unit_diagonal,
     is_diagonal,
     rank_range,
+    TaggedLinearOperator,
 )
 from .._solution import RESULTS
+from .._tags import diagonal_tag
 from .base import AbstractDirectLinearSolver
 from .misc import (
     check_rank_compat,
@@ -188,7 +190,8 @@ class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
         mask = abs_diag > rcond * jnp.max(abs_diag)
         if space == "null":
             mask = jnp.invert(mask)
-        return flat_basis(lambda c: c, size, diag.dtype, packed_structures, mask)
+        basis = flat_basis(lambda c: c, size, diag.dtype, packed_structures, mask)
+        return TaggedLinearOperator(basis, diagonal_tag)
 
     def assume_full_rank(self):
         return self.well_posed

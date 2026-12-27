@@ -39,6 +39,8 @@ from ._operator import (
     FunctionLinearOperator,
     IdentityLinearOperator,
     in_dtype,
+    is_circulant,
+    is_diagonal,
     is_unitary,
     linearise,
     TangentLinearOperator,
@@ -53,6 +55,7 @@ from ._solve import (
     nondifferentiable_inputs,
     partial_isometry_fast_path,
     resolve_state,
+    truncated_rank,
 )
 from ._solver import AutoLinearSolver, Normal
 from ._tags import partial_isometry_tag, unitary_tag
@@ -326,6 +329,13 @@ def _basis(
         )
     # As for the state: the derivatives come from the operator.
     basis = filter_stop_gradient(basis)
+    if (is_diagonal(operator) or is_circulant(operator)) and (
+        truncated_rank(solver, operator) is None
+    ):
+        # All such operators have the same eigenvectors, so the basis is locally
+        # constant. It needs no derivative rule, and any tags from the solver also hold
+        # for its (zero) tangent.
+        return basis
     options, solver = nondifferentiable_inputs(f"{space}_space", options, solver)
 
     def mv(vector: PyTree[ArrayLike]) -> PyTree[Array]:

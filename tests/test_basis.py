@@ -425,6 +425,76 @@ def test_zero_operator(space, getkey):
     assert jnp.all(jnp.isfinite(grad))
 
 
+@pytest.mark.parametrize("space", _spaces)
+@pytest.mark.parametrize("dtype", _dtypes)
+@pytest.mark.parametrize("structure", ("diagonal", "circulant"))
+def test_constant_basis(structure, dtype, space, getkey):
+    """All diagonal operators have the same eigenvectors, and likewise for circulant
+    ones, so the derivative of a basis with respect to the operator is exactly zero."""
+    fn = _basis_fns[space]
+    # Real and symmetric spectrum, so that the first column can be of either dtype.
+    values = jnp.array([1.0, 2.0, 0.0, 3.0, 0.0, 2.0]).astype(dtype)
+    if structure == "diagonal":
+        make, tag = lx.DiagonalLinearOperator, lx.diagonal_tag
+        structured_solver = lx.Diagonal(well_posed=False)
+    else:
+        make, tag = lx.CirculantLinearOperator, lx.circulant_tag
+        structured_solver = lx.Circulant(well_posed=False)
+        values = jnp.fft.ifft(values)
+        values = values if jnp.iscomplexobj(jnp.zeros((), dtype)) else values.real
+    v, t_values, t_v = (jr.normal(getkey(), (6,), dtype) for _ in range(3))
+
+    def tagged(x):
+        return lx.MatrixLinearOperator(make(x).as_matrix(), tag)
+
+    for make_operator, solver in (
+        (make, structured_solver),
+        (make, lx.AutoLinearSolver(well_posed=False)),
+        (tagged, lx.SVD()),
+    ):
+
+        def apply(x, v):
+            return fn(make_operator(x), solver).mv(v)
+
+        z = fn(make_operator(values), solver)
+        zz = z.as_matrix() @ z.as_matrix().conj().T
+        expected = _projector(make(values).as_matrix(), space)
+        np.testing.assert_allclose(zz, expected, atol=1e-10)
+        out, t_out = eqx.filter_jvp(apply, (values, v), (t_values, t_v))
+        np.testing.assert_allclose(out, z.mv(v), atol=1e-12)
+        np.testing.assert_array_equal(t_out, z.mv(t_v))
+
+
+def test_diagonal_basis_is_diagonal(getkey):
+    diag = jnp.array([1.0, 0.0, 2.0, 0.0])
+    pytree = {"a": diag[:2], "b": diag[None, 2:]}
+    for x in (diag, pytree):
+        for space, fn in _basis_fns.items():
+            for solver in (
+                lx.Diagonal(well_posed=False),
+                lx.AutoLinearSolver(well_posed=False),
+            ):
+                z = fn(lx.DiagonalLinearOperator(x), solver)
+                assert lx.is_diagonal(z)
+                assert lx.is_diagonal(z @ z.H)
+                np.testing.assert_allclose(
+                    (z @ z.H).as_matrix(), _projector(jnp.diag(diag), space)
+                )
+                np.testing.assert_allclose(lx.materialise(z).as_matrix(), z.as_matrix())
+
+
+def test_truncated_diagonal_derivative_raises(getkey):
+    """The basis is then for a randomised approximation, so is not constant."""
+    solver = lx.RandomisedHEVD(target_rank=2)
+
+    def fn(diag):
+        return lx.row_space(lx.DiagonalLinearOperator(diag), solver).as_matrix()
+
+    diag = jnp.array([4.0, 3.0, 2.0, 1.0])
+    with pytest.raises(NotImplementedError, match="target_rank"):
+        jax.jvp(fn, (diag,), (diag,))
+
+
 @pytest.mark.parametrize("dtype", _dtypes)
 def test_unitary_skips_solver(dtype, getkey):
     """A `unitary_tag`ged operator's own rows are a basis of its row space."""
