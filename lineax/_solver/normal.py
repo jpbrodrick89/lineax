@@ -291,13 +291,14 @@ class Normal(
             # found from its adjoint, so give advice that is the same for both.
             raise ValueError(
                 "`lineax.Normal` factorises the smaller of `A @ A.H` and `A.H @ A`. "
-                "To get this basis from that (e.g. for the row space or null space of "
-                "a wide operator, or the column space of a tall one) also needs a QR "
-                "decomposition, so is only supported if the operator is declared to be "
-                "rank-deficient, when that is small. If the operator is rank-deficient "
-                "then either declare a bound on its rank, e.g. with "
-                f"`lineax.MaxRankTag(r)` for some `r < {size}`, or use `lineax.SVD`. "
-                "If it is full rank then use `lineax.QR`."
+                "That is not enough to find the row space or null space of a wide "
+                "operator, or the column space of a tall one: this also needs a QR "
+                "decomposition. `lineax.Normal` only does this if the operator is "
+                "declared to be rank-deficient, as otherwise it is as expensive as a "
+                "QR decomposition of the operator itself. If the operator is full "
+                "rank, use `lineax.QR` instead. If it is rank-deficient, either "
+                "declare this, e.g. with `lineax.MaxRankTag(r)` for some `r < "
+                f"{size}`, or use `lineax.SVD` instead."
             )
         k = u.in_size()
         u_columns = matmat(u, jnp.eye(k, dtype=u.in_structure().dtype))
