@@ -267,6 +267,8 @@ class Normal(
                 f"{type(self.inner_solver).__name__}. Use a direct solver such as "
                 "`lx.HEVD()`."
             )
+        from .._solve import assumed_full_rank, truncated_rank  # circular import
+
         inner_state, tall, operator_conj_transpose, inner_options = state
         inner_basis = lambda space: self.inner_solver.basis(  # pyright: ignore[reportAttributeAccessIssue]
             inner_state, inner_options, space
@@ -275,30 +277,38 @@ class Normal(
             # `AᴴA` has the same row space and null space as `A`.
             return inner_basis(space)
 
-        # We have factorised `AAᴴ`, whose row space is the range of `A`. If `U` is a
-        # basis for that, then the columns of `AᴴU` span the row space of `A`.
-        # Orthonormalise them with a QR decomposition, whose other columns span the null
-        # space.
-        #
-        # This is only worth it if `U` has few columns. (If the rows are independent
-        # then `U` is square, or `None`.) The normal equations could orthonormalise them
-        # instead, e.g. as `Aᴴ U Λ^(-1/2)`, but not to machine precision, as they square
-        # the condition number.
-        u = inner_basis("row")
-        size = operator_conj_transpose.in_size()
-        if u is None or u.in_size() >= size:
+        if (
+            assumed_full_rank(self, operator_conj_transpose)
+            and truncated_rank(self, operator_conj_transpose) is None
+        ):
+            # A QR decomposition of `Aᴴ` is then all that is needed, so the normal
+            # equations have nothing to add.
+            #
             # This is also raised for e.g. the column space of a tall operator, when
             # found from its adjoint, so give advice that is the same for both.
             raise ValueError(
                 "`lineax.Normal` factorises the smaller of `A @ A.H` and `A.H @ A`. "
                 "That is not enough to find the row space or null space of a wide "
                 "operator, or the column space of a tall one: this also needs a QR "
-                "decomposition, which `lineax.Normal` will only perform if the "
-                "operator is declared to be rank-deficient. If the operator is full "
-                "rank, use `lineax.QR` instead. If it is rank-deficient, either "
-                "declare this, e.g. with `lineax.MaxRankTag(r)` for some "
-                f"`r < {size}`, or use `lineax.SVD` instead."
+                "decomposition. As the operator is declared to be full rank, or is "
+                "assumed to be by the inner solver, use `lineax.QR` directly instead. "
+                "If it may be rank-deficient, remove any full rank tag and use an "
+                "inner solver that supports this, e.g. `lineax.Normal(lineax.HEVD())`, "
+                "or `lineax.SVD` if it may also be ill-conditioned."
             )
+
+        # We have factorised `AAᴴ`, whose row space is the range of `A`. If `U` is a
+        # basis for that, then the columns of `AᴴU` span the row space of `A`.
+        # Orthonormalise them with a QR decomposition, whose other columns span the null
+        # space. This is small if the operator is declared to be of low rank, as then
+        # `U` has few columns.
+        #
+        # The normal equations could orthonormalise them instead, e.g. as
+        # `Aᴴ U Λ^(-1/2)`, but not to machine precision, as they square the condition
+        # number.
+        u = inner_basis("row")
+        if u is None:
+            return None
         k = u.in_size()
         u_columns = matmat(u, jnp.eye(k, dtype=u.in_structure().dtype))
         vectors = ravel_columns(matmat(operator_conj_transpose, u_columns))

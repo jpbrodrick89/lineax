@@ -80,6 +80,8 @@ def _cases(getkey, dtype):
         (tall, matrix(tall), lx.Normal(lx.Cholesky()), 3),
         (low, matrix(low), lx.Normal(lx.HEVD()), 2),
         (low, matrix(low, lx.RankTag(2)), lx.Normal(lx.HEVD()), 2),
+        (wide, matrix(wide), lx.Normal(lx.HEVD()), 3),
+        (wide_low, matrix(wide_low), lx.Normal(lx.HEVD()), 2),
         (wide_low, matrix(wide_low, lx.MaxRankTag(3)), lx.Normal(lx.HEVD()), 2),
         (wide_low, matrix(wide_low, lx.RankTag(2)), lx.Normal(lx.SVD()), 2),
         (wide_low, matrix(wide_low), lx.SVD(), 2),
@@ -127,6 +129,8 @@ def _case_ids():
         "normal-full",
         "normal-low-rank",
         "normal-rank",
+        "normal-wide-full",
+        "normal-wide-low-rank",
         "normal-wide-max-rank",
         "normal-wide-rank",
         "svd-wide",
@@ -276,6 +280,18 @@ def test_truncated_spaces_are_complementary(solver_cls, tags, oversample, getkey
     null = lx.null_space(operator, solver).as_matrix()
     np.testing.assert_allclose(jnp.trace(row @ row.T), 2, atol=1e-10)
     np.testing.assert_allclose(row @ row.T + null @ null.T, jnp.eye(5), atol=1e-10)
+
+
+@pytest.mark.parametrize("tags", ((), (lx.full_rank_tag,)))
+def test_truncated_normal(tags, getkey):
+    """As above, for a wide operator. The approximation is not full rank, so this does
+    not raise even if the operator is."""
+    operator = lx.MatrixLinearOperator(jr.normal(getkey(), (3, 6)), tags)
+    solver = lx.Normal(lx.RandomisedHEVD(target_rank=2))
+    row = lx.row_space(operator, solver).as_matrix()
+    null = lx.null_space(operator, solver).as_matrix()
+    np.testing.assert_allclose(jnp.trace(row @ row.T), 2, atol=1e-10)
+    np.testing.assert_allclose(row @ row.T + null @ null.T, jnp.eye(6), atol=1e-10)
 
 
 def test_trivial_subspaces(getkey):
@@ -499,33 +515,32 @@ def test_pytree_domain(getkey):
 
 @pytest.mark.parametrize("space", _spaces)
 def test_normal_raises(space, getkey):
-    """`Normal` is used to avoid a QR decomposition of the operator, so does not do one
-    as large as that."""
-    fn = _basis_fns[space]
-    low = _low_rank(getkey, 4, 6, 2, jnp.float64)
-    wide = jr.normal(getkey(), (3, 6))
-    for matrix, tags, solver in (
-        (low, (), lx.Normal(lx.HEVD())),
-        (low, lx.MinRankTag(1), lx.Normal(lx.HEVD())),
-        (wide, lx.full_rank_tag, lx.Normal(lx.HEVD())),
-        (wide, (), lx.Normal(lx.Cholesky())),
+    """If the operator is declared or assumed to be full rank then this needs only a QR
+    decomposition, and not the normal equations."""
+    matrix = jr.normal(getkey(), (3, 6))
+    operator = lx.MatrixLinearOperator(matrix)
+    tagged = lx.MatrixLinearOperator(matrix, lx.full_rank_tag)
+    for op, solver in (
+        (operator, lx.Normal(lx.Cholesky())),
+        (tagged, lx.Normal(lx.Cholesky())),
+        (tagged, lx.Normal(lx.HEVD())),
     ):
-        operator = lx.MatrixLinearOperator(matrix, tags)
-        with pytest.raises(ValueError, match="also needs a QR"):
-            fn(operator, solver)
+        with pytest.raises(ValueError, match="use `lineax.QR` directly"):
+            _basis_fns[space](op, solver)
     with pytest.raises(TypeError, match="direct inner solver"):
-        fn(lx.MatrixLinearOperator(low), lx.Normal(lx.LSMR(1e-8, 1e-8)))
+        _basis_fns[space](operator, lx.Normal(lx.LSMR(1e-8, 1e-8)))
 
 
 @pytest.mark.parametrize("inner_solver", (lx.HEVD(), lx.SVD(), lx.RandomisedHEVD()))
+@pytest.mark.parametrize("tags", ((), lx.MaxRankTag(3)))
 @pytest.mark.parametrize("dtype", _dtypes)
-def test_normal_four_subspaces(inner_solver, dtype, getkey):
+def test_normal_four_subspaces(inner_solver, tags, dtype, getkey):
     """One state gives the row and null spaces of both `A` and `Aᴴ`, including if the
-    declared bound is above the rank."""
+    rank is unknown, or below the declared bound."""
     solver = lx.Normal(inner_solver)
     for shape in ((7, 5), (5, 7)):
         matrix = _low_rank(getkey, *shape, 2, dtype)
-        operator = lx.MatrixLinearOperator(matrix, lx.MaxRankTag(3))
+        operator = lx.MatrixLinearOperator(matrix, tags)
         state = solver.init(operator, {})
         state_adjoint, options = solver.conj(*solver.transpose(state, {}))
         for space, fn in _basis_fns.items():
@@ -604,6 +619,7 @@ def _ad_cases(getkey, dtype):
         (low, (), lx.SVD()),
         (low, (lx.RankTag(2),), lx.SVD()),
         (low, (), lx.Normal(lx.HEVD())),
+        (wide_low, (), lx.Normal(lx.HEVD())),
         (wide_low, (lx.MaxRankTag(2),), lx.Normal(lx.HEVD())),
         (wide_low, (), lx.SVD()),
         (wide_low, (lx.MaxRankTag(2),), lx.RandomisedSVD(oversample=0)),
@@ -617,6 +633,7 @@ _ad_ids = [
     "svd-exact",
     "normal",
     "normal-wide",
+    "normal-wide-max-rank",
     "svd-wide",
     "randomised-svd",
     "hevd",
