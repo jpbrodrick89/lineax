@@ -132,16 +132,6 @@ def _keep_undefined(v: Any, ct: Any) -> Any:
         return None
 
 
-def _adjoint_pinv(operator, state, vector, options, solver):
-    """`(A⁺)ᴴ v`, as the solve against `Aᴴ` reusing the factorisation of `A`."""
-    if state is sentinel:
-        return operator.mv(vector)  # Orthonormal rows, so `A⁺ = Aᴴ`.
-    state, options = adjoint_state(operator, solver, state, options)
-    return linear_solve(
-        operator.H, vector, solver, state=state, options=options, throw=True
-    ).value
-
-
 def _basis_mv_jvp(space: _Space, primals, tangents):
     # Write `Z` for the basis of the null space, `Y` for that of the row space, and `B`
     # for either.
@@ -178,38 +168,36 @@ def _basis_mv_jvp(space: _Space, primals, tangents):
 
     check_truncated_derivative(solver, operator)
     t_operator = linearise(TangentLinearOperator(operator, t_operator))
+
+    def pinv(v):  # A⁺ v
+        return linear_solve(operator, v, solver, state=state, options=options).value
+
+    def adjoint_pinv(v):  # (A⁺)ᴴ v
+        if partial_isometry_fast_path(solver, operator, options):
+            # `A⁺ = Aᴴ`. There may not be a state to get the adjoint of: see `_basis`.
+            return operator.mv(v)
+        adj_state, adj_options = adjoint_state(operator, solver, state, options)
+        return linear_solve(
+            operator.H, v, solver, state=adj_state, options=adj_options
+        ).value
+
     if space == "null":
         if adjoint:
             # (Żᴴ) v = -Zᴴ A'ᴴ (A⁺)ᴴ v
-            w = _adjoint_pinv(operator, state, vector, options, solver)
+            w = adjoint_pinv(vector)
             term = (-(bind(t_operator.H.mv(w), options, solver, True) ** ω)).ω
         else:
             # Ż v = -A⁺ A' (Zv)
-            term = linear_solve(
-                operator,
-                t_operator.mv(out),
-                solver,
-                state=state,
-                options=options,
-                throw=True,
-            ).value
-            term = (-(term**ω)).ω
+            term = (-(pinv(t_operator.mv(out)) ** ω)).ω
     else:
         if adjoint:
             # (Ẏᴴ) v = Yᴴ A⁺ A' (I - YYᴴ) v
             residual = (vector**ω - bind(out, options, solver, False) ** ω).ω
-            w = linear_solve(
-                operator,
-                t_operator.mv(residual),
-                solver,
-                state=state,
-                options=options,
-                throw=True,
-            ).value
+            w = pinv(t_operator.mv(residual))
             term = bind(w, options, solver, True)
         else:
             # Ẏ v = (I - YYᴴ) A'ᴴ (A⁺)ᴴ (Yv)
-            w = _adjoint_pinv(operator, state, out, options, solver)
+            w = adjoint_pinv(out)
             u = t_operator.H.mv(w)
             yyu = bind(bind(u, options, solver, True), options, solver, False)
             term = (u**ω - yyu**ω).ω
