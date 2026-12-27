@@ -54,7 +54,7 @@ from ._solve import (
     partial_isometry_fast_path,
     truncated_rank,
 )
-from ._solver import AutoLinearSolver
+from ._solver import AutoLinearSolver, Normal
 from ._tags import partial_isometry_tag, unitary_tag
 
 
@@ -302,10 +302,11 @@ def _basis(
             "JAX array. If you are trying to pass a matrix then this should be passed "
             "as `lineax.MatrixLinearOperator(matrix)`."
         )
-    if not isinstance(solver, AbstractDirectLinearSolver):
+    if not isinstance(solver, AbstractDirectLinearSolver | Normal):
         raise ValueError(
-            f"`{name}` requires a `lineax.AbstractDirectLinearSolver`, which can read "
-            f"a basis off its factorisation. Got {type(solver).__name__}."
+            f"`{name}` requires a direct solver, which can read a basis off its "
+            "factorisation: a `lineax.AbstractDirectLinearSolver`, or `lineax.Normal` "
+            f"wrapping one. Got {type(solver).__name__}."
         )
     if options is None:
         options = {}
@@ -380,7 +381,8 @@ def null_space(
     **Arguments:**
 
     - `operator`: a linear operator.
-    - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use. Defaults to
+    - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
+        [`lineax.Normal`][] wrapping one if `operator` is not wide. Defaults to
         `AutoLinearSolver(well_posed=None)`.
     - `options`: additional options passed to the solver. Defaults to `None`.
     - `state`: as [`lineax.invert`][]. Some solvers do further work to find the basis,
@@ -414,7 +416,8 @@ def row_space(
     **Arguments:**
 
     - `operator`: a linear operator.
-    - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use. Defaults to
+    - `solver`: the [`lineax.AbstractDirectLinearSolver`][] to use, or
+        [`lineax.Normal`][] wrapping one if `operator` is not wide. Defaults to
         `AutoLinearSolver(well_posed=None)`, which assumes that `operator` has full
         rank. If it may be rank-deficient then pass
         `AutoLinearSolver(well_posed=False)`.

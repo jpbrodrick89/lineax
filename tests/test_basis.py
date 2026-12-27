@@ -77,6 +77,9 @@ def _cases(getkey, dtype):
         (low, matrix(low, lx.MaxRankTag(3)), lx.SVD(), 2),
         (low, matrix(low, lx.MinRankTag(1)), lx.SVD(), 2),
         (tall, matrix(tall), lx.SVD(), 3),
+        (tall, matrix(tall), lx.Normal(lx.Cholesky()), 3),
+        (low, matrix(low), lx.Normal(lx.HEVD()), 2),
+        (low, matrix(low, lx.RankTag(2)), lx.Normal(lx.HEVD()), 2),
         (wide_low, matrix(wide_low), lx.SVD(), 2),
         (wide_low, matrix(wide_low, lx.RankTag(2)), lx.SVD(), 2),
         (wide_low, matrix(wide_low), lx.AutoLinearSolver(well_posed=False), 2),
@@ -119,6 +122,9 @@ def _case_ids():
         "svd-max-rank",
         "svd-min-rank",
         "svd-full",
+        "normal-full",
+        "normal-low-rank",
+        "normal-rank",
         "svd-wide",
         "svd-wide-rank",
         "auto-wide-low-rank",
@@ -487,6 +493,16 @@ def test_pytree_domain(getkey):
     assert eqx.tree_equal(null.out_structure(), struct) is True
 
 
+@pytest.mark.parametrize("space", _spaces)
+def test_normal_raises(space, getkey):
+    low = _low_rank(getkey, 6, 4, 2, jnp.float64)
+    with pytest.raises(ValueError, match="wide operator"):
+        _basis_fns[space](lx.MatrixLinearOperator(low.T), lx.Normal(lx.HEVD()))
+    with pytest.raises(TypeError, match="direct inner solver"):
+        solver = lx.Normal(lx.LSMR(1e-8, 1e-8))
+        _basis_fns[space](lx.MatrixLinearOperator(low), solver)
+
+
 def test_invalid_inputs(getkey):
     matrix = jr.normal(getkey(), (3, 6))
     # Under the test suite's runtime typechecking this is caught by the annotation.
@@ -554,13 +570,22 @@ def _ad_cases(getkey, dtype):
         (wide, (), lx.QR()),
         (low, (), lx.SVD()),
         (low, (lx.RankTag(2),), lx.SVD()),
+        (low, (), lx.Normal(lx.HEVD())),
         (wide_low, (), lx.SVD()),
         (wide_low, (lx.MaxRankTag(2),), lx.RandomisedSVD(oversample=0)),
         (hpsd, (lx.positive_semidefinite_tag,), lx.HEVD()),
     ]
 
 
-_ad_ids = ["qr-wide", "svd-masked", "svd-exact", "svd-wide", "randomised-svd", "hevd"]
+_ad_ids = [
+    "qr-wide",
+    "svd-masked",
+    "svd-exact",
+    "normal",
+    "svd-wide",
+    "randomised-svd",
+    "hevd",
+]
 
 
 def _functional(space, tags, solver, u, v):

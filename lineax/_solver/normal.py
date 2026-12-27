@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import equinox.internal as eqxi
 import jax.numpy as jnp
@@ -241,6 +241,32 @@ class Normal(
     def slogdet_jvp(self, operator, t_operator, state, options):
         del operator, t_operator, state, options
         return None
+
+    def basis(
+        self,
+        state: tuple[
+            _InnerSolverState, eqxi.Static, AbstractLinearOperator, dict[str, Any]
+        ],
+        options: dict[str, Any],
+        space: Literal["row", "null"],
+    ) -> AbstractLinearOperator | None:
+        del options
+        if not _is_direct(self.inner_solver):
+            raise TypeError(
+                "`Normal.basis` requires a direct inner solver, got "
+                f"{type(self.inner_solver).__name__}. Use a direct solver such as "
+                "`lx.HEVD()`."
+            )
+        inner_state, tall, _, inner_options = state
+        if not tall.value:
+            raise ValueError(
+                "`lineax.Normal` does not provide a basis for the row space or null "
+                "space of a wide operator `A`: it factorises `A @ A.H`, which only "
+                "describes the range of `A`. Use `lineax.QR` if the operator has "
+                "independent rows, or else `lineax.SVD`."
+            )
+        # `AᴴA` has the same row space and null space as `A`.
+        return self.inner_solver.basis(inner_state, inner_options, space)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 Normal.__init__.__doc__ = """**Arguments:**
