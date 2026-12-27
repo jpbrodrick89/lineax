@@ -878,6 +878,33 @@ def test_full_rank_tag_skips_pseudoinverse_jvp_terms(solver, tag, getkey):
 
 
 # ---------------------------------------------------------------------------
+# HEVD: verification of semidefinite tags
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank_tags", ((), (lx.MaxRankTag(2),)))
+@pytest.mark.parametrize(
+    "tag, eigvals, match",
+    (
+        (lx.positive_semidefinite_tag, [5.0, 0, 0, -1e-6], "be positive semidefinite"),
+        (lx.negative_semidefinite_tag, [-5.0, 0, 0, 1e-6], "be negative semidefinite"),
+        (lx.semidefinite_tag, [5.0, 0, 0, -1e-6], "be semidefinite"),
+        (lx.semidefinite_tag, [-5.0, 0, 0, 1e-6], "be semidefinite"),
+    ),
+)
+def test_hevd_checks_semidefinite(tag, eigvals, match, rank_tags):
+    # The rank is as declared, so this is not caught by the check on that. Either the
+    # tag is wrong, or the small eigenvalue is roundoff error, and `rcond` is too small.
+    matrix = _hermitian_with_spectrum(jax.random.PRNGKey(0), eigvals)
+    operator = lx.MatrixLinearOperator(matrix, (tag, *rank_tags))
+    vector = jnp.arange(4.0) + 0.5
+    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
+        lx.linear_solve(operator, vector, lx.HEVD())
+    x = lx.linear_solve(operator, vector, lx.HEVD(rcond=1e-5)).value
+    assert jnp.allclose(x, jnp.linalg.pinv(matrix, rtol=1e-5) @ vector)
+
+
+# ---------------------------------------------------------------------------
 # Diagonal and Circulant: verification of the bounds and skipping the mask
 # ---------------------------------------------------------------------------
 

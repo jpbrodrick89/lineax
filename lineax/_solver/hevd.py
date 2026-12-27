@@ -32,14 +32,13 @@ from .._operator import (
     linearise,
     matmat,
     max_rank,
-    rank_range,
+    min_rank,
 )
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
     above_cutoff,
-    max_rank_message,
-    min_rank_message,
+    check_rank_range,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -66,6 +65,35 @@ def _retained(state: _HEVDState) -> tuple[Array, Array]:
     (w, v), ranks, _ = state
     _, hi = ranks.value
     return w[:hi], v[:, :hi]
+
+
+def _check_semidefinite(
+    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array
+) -> Array:
+    """Returns the eigenvalues `w`, but raises if `operator` is declared to be
+    semidefinite and `solver` would treat any of the wrong sign as nonzero.
+    """
+    if not is_semidefinite(operator) or w.size == 0:
+        return w
+    m = operator.in_size()
+    cutoff = resolve_rcond(solver.rcond, m, m, w.dtype) * jnp.max(jnp.abs(w))
+    any_negative = jnp.any(w < -cutoff)
+    any_positive = jnp.any(w > cutoff)
+    if is_positive_semidefinite(operator):
+        wrong, tag, found = any_negative, "positive semidefinite", "negative ones"
+    elif is_negative_semidefinite(operator):
+        wrong, tag, found = any_positive, "negative semidefinite", "positive ones"
+    else:
+        wrong, tag, found = any_negative & any_positive, "semidefinite", "both signs"
+    return eqx.error_if(
+        w,
+        wrong,
+        f"lineax.{type(solver).__name__}: the operator was declared (by its tags, or "
+        f"by composition rules) to be {tag}, but its eigenvalues above the rcond "
+        f"threshold in magnitude include {found}. Either the tag is incorrect, or "
+        "these are due to roundoff error and should be treated as zero. Remove the "
+        "tag, increase `rcond`, or set `EQX_ON_ERROR=off` to skip this check.",
+    )
 
 
 class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
@@ -97,55 +125,27 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             )
         # Ascending (signed) order. A sketch may hold fewer than `m` eigenpairs.
         w, v = self._eigh(operator)
-        lo, hi = rank_range(operator)
-        # Less than `hi` with a smaller `target_rank`. That truncates on purpose, so
-        # the upper bound is not checked, and a lower bound above it is checked only up
-        # to it: if the operator has rank at least `lo > r`, then the `r` values that a
-        # sketch keeps all lie above the cutoff (almost surely).
+        w = _check_semidefinite(self, operator, w)
         r = self._kept_rank(operator)
-        lo = min(lo, r)
-        m = v.shape[0]
-        if lo > 0 or r < w.shape[0]:
-            # Check the declared bounds against the cutoff that `compute` masks at.
-            # (`w` is nonempty, as `0 < lo` or `r < w.shape[0]`.)
-            rcond = resolve_rcond(self.rcond, m, m, w.dtype) * jnp.max(jnp.abs(w))
-            name = type(self).__name__
-            if lo > 0:
-                w = eqx.error_if(
-                    w,
-                    jnp.sum(jnp.abs(w) <= rcond) > w.shape[0] - lo,
-                    min_rank_message(name, lo, "eigenvalues"),
-                )
-            if r < w.shape[0]:
-                # `compute` truncates to a leading slice, so order the eigenpairs by
-                # descending magnitude, as cheaply as the tags allow.
-                if r < hi:
-                    # A smaller `target_rank` skips the check below, which would catch
-                    # a mistagged PSD/NSD operator, so don't rely on the tags.
-                    order = jnp.argsort(jnp.abs(w))[::-1]
-                    w, v = w[order], v[:, order]
-                elif is_positive_semidefinite(operator):
-                    w, v = w[::-1], v[:, ::-1]
-                elif is_negative_semidefinite(operator):
-                    pass  # Already descending in magnitude.
-                elif is_semidefinite(operator):
-                    # The largest magnitudes are at one end or the other.
-                    is_nsd = jnp.abs(w[0]) > jnp.abs(w[-1])
-                    w = jnp.where(is_nsd, w, w[::-1])
-                    v = jnp.where(is_nsd, v, v[:, ::-1])
-                else:
-                    order = jnp.argsort(jnp.abs(w))[::-1]
-                    w, v = w[order], v[:, order]
-                if r == hi:
-                    # This also catches a mistagged PSD/NSD operator, whose large
-                    # eigenvalues would sit on the truncated side.
-                    w = eqx.error_if(
-                        w,
-                        jnp.max(jnp.abs(w[r:])) > rcond,
-                        max_rank_message(name, r, "eigenvalues"),
-                    )
+        w = check_rank_range(self, operator, w, r)
+        if r < len(w):
+            # `compute` uses only the first `r`, so put the largest first, as cheaply as
+            # the tags (checked above) allow.
+            if is_positive_semidefinite(operator):
+                w, v = w[::-1], v[:, ::-1]
+            elif is_negative_semidefinite(operator):
+                pass  # Already descending in magnitude.
+            elif is_semidefinite(operator):
+                # The largest magnitudes are at one end or the other.
+                is_nsd = jnp.abs(w[0]) > jnp.abs(w[-1])
+                w = jnp.where(is_nsd, w, w[::-1])
+                v = jnp.where(is_nsd, v, v[:, ::-1])
+            else:
+                order = jnp.argsort(jnp.abs(w))[::-1]
+                w, v = w[order], v[:, order]
+        ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
-        return (w, v), eqxi.Static((lo, r)), packed_structures
+        return (w, v), eqxi.Static(ranks), packed_structures
 
     def compute(
         self,
@@ -232,6 +232,9 @@ class HEVD(AbstractHEVD):
     definite or even nonsingular: in the singular case this solver returns
     the pseudoinverse solution. This is the optimised Hermitian analogue of
     [`lineax.SVD`][].
+
+    If the operator is tagged as positive/negative semidefinite, then an error is raised
+    if any eigenvalue of the wrong sign is above the `rcond` threshold in magnitude.
 
     If the operator is large and known to be low-rank then [`lineax.RandomisedHEVD`][]
     is usually faster, and uses only matrix-vector products.

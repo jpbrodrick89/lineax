@@ -431,15 +431,21 @@ def test_target_rank_checks(solver_cls, getkey):
     # which holds here.
     lx.linear_solve(max_rank_2, vector, solver_cls(target_rank=1))
     lx.linear_solve(min_rank_4, vector, solver_cls(target_rank=3))
-    # Nor PSD, which isn't checked, but the eigenvalues kept are still the largest in
-    # magnitude, 3 and -2, as with this `rcond`.
+    # The eigenvalues kept are the largest in magnitude, 3 and -2, as with this `rcond`.
+    hermitian = lx.MatrixLinearOperator(matrix, lx.hermitian_tag)
+    solution = lx.linear_solve(hermitian, vector, solver_cls(target_rank=2))
+    expected = lx.linear_solve(hermitian, vector, lx.HEVD(rcond=0.5))
+    assert tree_allclose(solution.value, expected.value, rtol=1e-10, atol=1e-10)
+    # So it isn't PSD, which is checked where the signs are known.
     psd = lx.MatrixLinearOperator(
         matrix, (lx.hermitian_tag, lx.positive_semidefinite_tag)
     )
-    hermitian = lx.MatrixLinearOperator(matrix, lx.hermitian_tag)
-    solution = lx.linear_solve(psd, vector, solver_cls(target_rank=2))
-    expected = lx.linear_solve(hermitian, vector, lx.HEVD(rcond=0.5))
-    assert tree_allclose(solution.value, expected.value, rtol=1e-10, atol=1e-10)
+    if solver_cls is lx.RandomisedHEVD:
+        with pytest.raises(eqx.EquinoxRuntimeError, match="positive semidefinite"):
+            lx.linear_solve(psd, vector, solver_cls(target_rank=2))
+    else:
+        solution = lx.linear_solve(psd, vector, solver_cls(target_rank=2))
+        assert tree_allclose(solution.value, expected.value, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize(

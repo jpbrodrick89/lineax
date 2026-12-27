@@ -15,7 +15,6 @@
 import abc
 from typing import Any, TypeAlias
 
-import equinox as eqx
 import equinox.internal as eqxi
 import jax.lax as lax
 import jax.numpy as jnp
@@ -28,14 +27,13 @@ from .._operator import (
     linearise,
     matmat,
     max_rank,
-    rank_range,
+    min_rank,
 )
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
     above_cutoff,
-    max_rank_message,
-    min_rank_message,
+    check_rank_range,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -91,32 +89,11 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
     def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
         del options
         u, s, vt = self._svd(operator)
-        lo, hi = rank_range(operator)
-        # Less than `hi` with a smaller `target_rank`. That truncates on purpose, so
-        # the upper bound is not checked, and a lower bound above it is checked only up
-        # to it: if the operator has rank at least `lo > r`, then the `r` values that a
-        # sketch keeps all lie above the cutoff (almost surely).
         r = self._kept_rank(operator)
-        lo = min(lo, r)
-        check_hi = r == hi and hi < s.shape[0]
-        if lo > 0 or check_hi:
-            # Check the declared bounds against the cutoff that `compute` masks at.
-            # (`s` is nonempty, as `0 < lo <= size` or `hi < size`.)
-            m, n = u.shape[0], vt.shape[1]
-            rcond = resolve_rcond(self.rcond, n, m, s.dtype) * s[0]
-            name = type(self).__name__
-            # `s` is descending, so `s[lo - 1]` certifies the leading `lo`, and `s[hi]`
-            # the trailing ones that `compute` truncates.
-            if lo > 0:
-                s = eqx.error_if(
-                    s, s[lo - 1] <= rcond, min_rank_message(name, lo, "singular values")
-                )
-            if check_hi:
-                s = eqx.error_if(
-                    s, s[hi] > rcond, max_rank_message(name, hi, "singular values")
-                )
+        s = check_rank_range(self, operator, s, r)
+        ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
-        return (u, s, vt), eqxi.Static((lo, r)), packed_structures
+        return (u, s, vt), eqxi.Static(ranks), packed_structures
 
     def compute(
         self,
