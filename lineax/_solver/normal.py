@@ -267,7 +267,7 @@ class Normal(
                 f"{type(self.inner_solver).__name__}. Use a direct solver such as "
                 "`lx.HEVD()`."
             )
-        from .._solve import assumed_full_rank, truncated_rank  # circular import
+        from .._solve import assumed_full_rank  # circular import
 
         inner_state, tall, operator_conj_transpose, inner_options = state
         inner_basis = lambda space: self.inner_solver.basis(  # pyright: ignore[reportAttributeAccessIssue]
@@ -277,10 +277,7 @@ class Normal(
             # `AᴴA` has the same row space and null space as `A`.
             return inner_basis(space)
 
-        if (
-            assumed_full_rank(self, operator_conj_transpose)
-            and truncated_rank(self, operator_conj_transpose) is None
-        ):
+        if assumed_full_rank(self, operator_conj_transpose):
             # A QR decomposition of `Aᴴ` is then all that is needed, so the normal
             # equations have nothing to add.
             #

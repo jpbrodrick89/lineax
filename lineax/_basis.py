@@ -52,7 +52,6 @@ from ._solve import (
     check_truncated_derivative,
     linear_solve,
     partial_isometry_fast_path,
-    truncated_rank,
 )
 from ._solver import AutoLinearSolver, Normal
 from ._tags import partial_isometry_tag, unitary_tag
@@ -310,10 +309,8 @@ def _basis(
         )
     if options is None:
         options = {}
-    if (
-        operator.in_size() <= operator.out_size()
-        and assumed_full_rank(solver, operator)
-        and truncated_rank(solver, operator) is None
+    if operator.in_size() <= operator.out_size() and assumed_full_rank(
+        solver, operator
     ):
         # Independent columns, so no factorisation is needed. Trace `init` abstractly,
         # as it makes the solver's own checks, e.g. that the operator is square.
