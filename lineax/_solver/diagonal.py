@@ -183,7 +183,8 @@ class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
         if diag is None or self.well_posed or full_rank.value:
             return None  # Never needed: the columns are independent.
         # The coordinate vectors, masked to those on the right side of the same cutoff
-        # as `compute`. (The state records no rank bounds to narrow them by.)
+        # as `compute`. A declared rank could be used to leave some of them out, but
+        # then the basis would not be diagonal, and that structure is worth more.
         (size,) = diag.shape
         rcond = resolve_rcond(self.rcond, size, size, diag.dtype)
         abs_diag = jnp.abs(diag)

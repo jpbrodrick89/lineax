@@ -213,6 +213,55 @@ def test_rank_bounds(dtype, getkey):
         )
 
 
+@pytest.mark.parametrize("solver", (lx.HEVD(), lx.RandomisedHEVD()))
+@pytest.mark.parametrize("dtype", _dtypes)
+def test_min_rank_hevd(solver, dtype, getkey):
+    """Only a lower bound on the rank, and an indefinite operator, for which the
+    eigenvalues in the null space are in the middle."""
+    factor, _ = jnp.linalg.qr(jr.normal(getkey(), (7, 4), dtype))
+    matrix = (
+        factor @ jnp.diag(jnp.array([3.0, -2.0, 1.0, -4.0], dtype)) @ factor.conj().T
+    )
+    for lo in (0, 1, 3, 4):
+        operator = lx.MatrixLinearOperator(
+            matrix, (lx.hermitian_tag, lx.MinRankTag(lo))
+        )
+        for space, fn in _basis_fns.items():
+            z = fn(operator, solver).as_matrix()
+            assert z.shape == (7, 7 - lo if space == "null" else 7)
+            np.testing.assert_allclose(
+                z @ z.conj().T, _projector(matrix, space), atol=1e-8
+            )
+
+
+@pytest.mark.parametrize("n", (7, 8))
+@pytest.mark.parametrize("dtype", _dtypes)
+def test_min_rank_circulant(dtype, n, getkey):
+    """This includes bounds that split a pair of modes with conjugate eigenvalues."""
+    # The spectrum of a real operator: `k` and `n - k` are conjugates.
+    k = np.arange(n)
+    pairs = jnp.array([1.0, 0.0, 3.0, 2.0, 0.0])[np.minimum(k, n - k)]
+    phase = jnp.exp(1j * jnp.where(k < n - k, 1, -1) * jnp.where(pairs == 2, 1.0, 0.0))
+    column = jnp.fft.ifft(pairs * phase)
+    column = column if jnp.iscomplexobj(jnp.zeros((), dtype)) else column.real
+    operator = lx.CirculantLinearOperator(column)
+    solver = lx.Circulant(well_posed=False)
+    v = jr.normal(getkey(), (n,), dtype)
+    for lo in range(6):
+        tagged = lx.TaggedLinearOperator(operator, lx.MinRankTag(lo))
+        for op in (tagged, tagged.T, tagged.H):
+            z = lx.null_space(op, solver)
+            assert z.in_size() == n - lo
+            projector = _projector(op.as_matrix(), "null")
+            z_mat = z.as_matrix()
+            np.testing.assert_allclose(z_mat @ z_mat.conj().T, projector, atol=1e-10)
+            np.testing.assert_allclose(z.mv(z.H.mv(v)), projector @ v, atol=1e-10)
+    # The operator has rank 5, so one more raises.
+    tagged = lx.TaggedLinearOperator(operator, lx.MinRankTag(6))
+    with pytest.raises(Exception, match="rank at least 6"):
+        jax.block_until_ready(lx.null_space(tagged, solver).as_matrix())
+
+
 def test_exact_rank_skips_mask(getkey):
     """`min_rank == max_rank` takes the no-mask path, whose columns are orthonormal,
     and agrees with the masked path."""

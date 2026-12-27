@@ -234,27 +234,20 @@ def spectral_basis(
     v: Shaped[Array, "n k"],
     kept: Bool[Array, " k"],
     ranks: tuple[int, int],
-    is_sorted: bool,
     space: Literal["row", "null"],
     packed_structures: PackedStructures,
 ) -> AbstractLinearOperator:
     """The basis for the row space or null space of an operator, from orthonormal
     columns `v`, of which those that are `kept` span its row space.
 
-    `ranks` is the static `(lo, hi)`, where `compute` uses at most `hi` of the columns,
-    and at least `lo` are kept. If `is_sorted` then the kept ones come first, and
-    `compute` uses only the leading `hi`. Otherwise `hi` must be `k`.
+    `ranks` is the static `(lo, hi)`, where `compute` uses only the leading `hi`
+    columns. For the null space, at least the leading `lo` must be kept.
     """
     n, k = v.shape
     lo, hi = ranks
     # We only know statically that `lo <= rank <= hi`, so take every column that might
     # be in the subspace, and zero out those that are not.
-    if space == "row":
-        columns = slice(None, hi)
-    elif is_sorted or lo == k:
-        columns = slice(lo, None)
-    else:
-        columns = slice(None)
+    columns = slice(None, hi) if space == "row" else slice(lo, None)
     if lo == hi:
         mask = None  # The rank is known, and was checked in `init`.
     else:

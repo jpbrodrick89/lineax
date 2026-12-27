@@ -229,16 +229,20 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         del options
         (w, v), ranks, packed_structures = state
         n, k = v.shape
-        _, hi = ranks.value
+        lo, hi = ranks.value
         # The same cutoff as `compute`. (There may be no eigenvalues.)
         abs_w = jnp.abs(w)
         rcond = resolve_rcond(self.rcond, n, n, w.dtype)
         kept = abs_w > rcond * jnp.max(abs_w, initial=0)
+        if space == "null" and hi == k and 0 < lo < k:
+            # `init` has not ordered the eigenpairs. Put the largest first, as at least
+            # `lo` of them are not in the null space.
+            order = jnp.argsort(abs_w)[::-1]
+            v, kept = v[:, order], kept[order]
         return spectral_basis(
             v,
             kept,
             ranks.value,
-            is_sorted=hi < k,  # `init` only orders the eigenpairs if so.
             space=space,
             packed_structures=packed_structures,
         )

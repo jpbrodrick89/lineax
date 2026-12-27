@@ -211,7 +211,6 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
             vt.conj().T,
             kept,
             ranks.value,
-            is_sorted=True,
             space=space,
             packed_structures=packed_structures,
         )

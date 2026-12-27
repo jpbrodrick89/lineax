@@ -915,9 +915,10 @@ def test_diagonal_circulant_full_rank_skips_mask(solver_type, getkey):
     solver = solver_type()
     if solver_type is lx.Diagonal:
         _, full_rank, _ = lx.Diagonal().init(tagged, {})
+        assert full_rank.value
     else:
-        (_, _, full_rank), _ = lx.Circulant().init(tagged, {})
-    assert full_rank.value
+        (_, _, min_rank), _ = lx.Circulant().init(tagged, {})
+        assert min_rank.value == 6
     vector = jax.random.normal(getkey(), (6,))
     sol = lx.linear_solve(tagged, vector, solver)
     assert jnp.allclose(sol.value, jnp.linalg.solve(matrix, vector))
