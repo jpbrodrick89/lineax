@@ -108,17 +108,20 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
         of them than the size of the operator.
         """
 
-    def _check_operator(self, operator: AbstractLinearOperator):
+    @abc.abstractmethod
+    def _kept_rank(self, operator: AbstractLinearOperator) -> int:
+        """Returns how many eigenpairs `compute` uses: at most the declared upper bound
+        on the rank of `operator`.
+        """
+
+    def _decompose(self, operator: AbstractLinearOperator):
         if not is_hermitian(operator):
             raise ValueError(
                 f"`{type(self).__name__}` may only be used for linear solves with "
                 "Hermitian matrices."
             )
-
-    def _decompose(self, operator: AbstractLinearOperator):
         w, v = self._eigh(operator)
         r = self._kept_rank(operator)
-        assert r is not None
         if r < len(w) or 0 < min_rank(operator) < len(w):
             # `compute` uses only the first `r`, and `basis` assumes that the first
             # `min_rank` are not in the null space. So put the largest first, as cheaply
@@ -135,10 +138,7 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
             else:
                 order = jnp.argsort(jnp.abs(w))[::-1]
                 w, v = w[order], v[:, order]
-        return _check_semidefinite(self, operator, w, r), v
-
-    def _conj_modes(self, modes):
-        return modes.conj()
+        return _check_semidefinite(self, operator, w, r), v, r
 
     def _divide(self, modes, divisor, vector):
         v = modes[:, : len(divisor)]

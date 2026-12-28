@@ -180,12 +180,13 @@ def check_rank_range(
     solver: "AbstractEigenbasisLinearSolver | AbstractSVD",
     operator: AbstractLinearOperator,
     values: Array,
-    kept_rank: int | None = None,
+    kept_rank: int,
 ) -> Array:
     """Returns `values`, but raises if the number of them that `solver` treats as
     nonzero is not within the declared rank range of `operator`. These must be all of
     its singular values (or its eigenvalues, if it is normal), or those of a sketch of
-    it, in any order. Does not raise for `nan`s, about which nothing is known.
+    it, in any order. `kept_rank` is how many of them `solver` uses. Does not raise for
+    `nan`s, about which nothing is known.
 
     If `kept_rank` is less than the declared upper bound then `solver` truncates to it
     on purpose, so the upper bound is not checked, and a lower bound above it is checked
@@ -194,12 +195,11 @@ def check_rank_range(
 
     With `rcond=0`, no value is negligible because of its size, so there is no tolerance
     with which to judge those that `solver` leaves out. So the upper bound is not
-    checked then either, unless `kept_rank` is `None`, for a solver that does not
-    truncate.
+    checked then either, unless `solver` uses them all.
     """
     (size,) = values.shape
     lo, hi = rank_range(operator)
-    if kept_rank is not None and kept_rank < hi:
+    if kept_rank < hi:
         lo, hi = min(lo, kept_rank), size
     if solver.assume_full_rank() or (lo == 0 and hi >= size):
         return values
@@ -209,7 +209,7 @@ def check_rank_range(
         solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
     )
     cutoff = rcond * jnp.max(magnitudes)
-    if lo == kept_rank:
+    if lo == kept_rank < size:
         hint = "use `rcond=0` if you are certain of the rank, "
     else:
         hint = ""
@@ -227,7 +227,7 @@ def check_rank_range(
         )
     if hi < size:
         too_many = jnp.sum(magnitudes > cutoff) > hi
-        if kept_rank is not None:
+        if kept_rank < size:
             # If `rcond` is a constant zero then XLA removes the check altogether.
             too_many = too_many & (rcond > 0)
         values = eqx.error_if(

@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 from lineax._tags import invert_tags
 
-from .helpers import tree_allclose
+from .helpers import tree_allclose, unpack_state
 
 
 # ---------------------------------------------------------------------------
@@ -602,13 +602,13 @@ def test_svd_truncates_to_max_rank():
     solver = lx.SVD()
 
     plain = lx.MatrixLinearOperator(matrix)
-    (u_full, s_full, vt_full), ranks, _ = solver.init(plain, {})
+    (u_full, s_full, vt_full), ranks = unpack_state(solver.init(plain, {}))
     assert s_full.shape == (10,)
-    assert ranks.value == (0, 10)
+    assert ranks == (0, 10)
 
     tagged = lx.MatrixLinearOperator(matrix, lx.MaxRankTag(2))
-    (u_t, s_t, vt_t), ranks, _ = solver.init(tagged, {})
-    assert ranks.value == (0, 2)
+    (u_t, s_t, vt_t), ranks = unpack_state(solver.init(tagged, {}))
+    assert ranks == (0, 2)
     assert u_t.shape == (10, 10)
     assert s_t.shape == (10,)
     assert vt_t.shape == (10, 10)
@@ -657,14 +657,14 @@ def test_hevd_truncates_to_max_rank():
     solver = lx.HEVD()
 
     plain = lx.MatrixLinearOperator(matrix, lx.hermitian_tag)
-    (w_full, v_full), ranks, _ = solver.init(plain, {})
+    (w_full, v_full), ranks = unpack_state(solver.init(plain, {}))
     assert w_full.shape == (5,)
     assert v_full.shape == (5, 5)
-    assert ranks.value == (0, 5)
+    assert ranks == (0, 5)
 
     tagged = lx.MatrixLinearOperator(matrix, (lx.hermitian_tag, lx.MaxRankTag(2)))
-    (w_t, v_t), ranks, _ = solver.init(tagged, {})
-    assert ranks.value == (0, 2)
+    (w_t, v_t), ranks = unpack_state(solver.init(tagged, {}))
+    assert ranks == (0, 2)
     assert w_t.shape == (5,)
     assert v_t.shape == (5, 5)
 
@@ -695,8 +695,8 @@ def test_hevd_truncation_branches(tag, eigvals, solver):
     plain = lx.MatrixLinearOperator(matrix, tag)
     tagged = lx.MatrixLinearOperator(matrix, (tag, lx.MaxRankTag(2)))
 
-    (w_t, v_t), ranks, _ = solver.init(tagged, {})
-    assert ranks.value == (0, 2)
+    (w_t, v_t), ranks = unpack_state(solver.init(tagged, {}))
+    assert ranks == (0, 2)
     # The state keeps every eigenpair, ordered by descending magnitude: the retained
     # pairs lead, and the trailing ones span the null space.
     assert w_t.shape == (5,)
@@ -749,8 +749,8 @@ def test_full_rank_tag_solves(solver, tag, getkey):
         tags = (tag,)
     tagged = lx.MatrixLinearOperator(matrix, tags)
     assert lx.is_full_rank(tagged)
-    _, ranks, _ = solver.init(tagged, {})
-    assert ranks.value == (6, 6)
+    _, ranks = unpack_state(solver.init(tagged, {}))
+    assert ranks == (6, 6)
     vector = jax.random.normal(getkey(), (6,))
     sol = lx.linear_solve(tagged, vector, solver)
     assert jnp.allclose(sol.value, jnp.linalg.solve(matrix, vector))
@@ -770,10 +770,10 @@ def test_exact_rank_tag_truncates_and_skips_mask(solver, getkey):
         base_tags = ()
     plain = lx.MatrixLinearOperator(matrix, base_tags)
     tagged = lx.MatrixLinearOperator(matrix, (*base_tags, lx.RankTag(2)))
-    _, ranks, _ = solver.init(tagged, {})
-    assert ranks.value == (2, 2)
-    _, ranks, _ = solver.init(plain, {})
-    assert ranks.value == (0, 6)
+    _, ranks = unpack_state(solver.init(tagged, {}))
+    assert ranks == (2, 2)
+    _, ranks = unpack_state(solver.init(plain, {}))
+    assert ranks == (0, 6)
     vector = jax.random.normal(getkey(), (6,))
     sol = lx.linear_solve(tagged, vector, solver)
     assert jnp.allclose(sol.value, lx.linear_solve(plain, vector, solver).value)
@@ -1011,11 +1011,8 @@ def test_diagonal_circulant_full_rank_skips_mask(solver_type, getkey):
         matrix = op.as_matrix()
         tagged = lx.TaggedLinearOperator(op, lx.MinRankTag(6))
     solver = solver_type()
-    if solver_type is lx.Diagonal:
-        _, ranks, _ = lx.Diagonal().init(tagged, {})
-    else:
-        _, ranks, _ = lx.Circulant().init(tagged, {})
-    assert ranks.value == (6, 6)
+    state = solver.init(tagged, {})
+    assert (state.lo, state.used) == (6, 6)
     vector = jax.random.normal(getkey(), (6,))
     sol = lx.linear_solve(tagged, vector, solver)
     assert jnp.allclose(sol.value, jnp.linalg.solve(matrix, vector))

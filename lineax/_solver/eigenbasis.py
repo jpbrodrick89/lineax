@@ -14,17 +14,16 @@
 
 import abc
 import math
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal
 
 import equinox as eqx
-import equinox.internal as eqxi
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
 
 from .._misc import resolve_rcond, unit_phase
-from .._operator import AbstractLinearOperator, rank_range
+from .._operator import AbstractLinearOperator, conj, min_rank
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
@@ -39,14 +38,22 @@ from .misc import (
 )
 
 
-# `(eigenvalues, modes), (lo, used), packed_structures`. `compute` uses the first `used`
-# eigenvalues, of which at least `lo` are known to lie above the rcond cutoff: certified
-# in `init`, or assumed if the solver is `well_posed`. So if `lo == used` then it skips
-# masking. The others are kept for the null space. What `modes` holds is up to the
-# solver.
-EigenbasisState: TypeAlias = tuple[
-    tuple[Array, PyTree[Any]], eqxi.Static[tuple[int, int]], PackedStructures
-]
+class EigenbasisState(eqx.Module):
+    """The factorisation `A = Q Λ Q^H`.
+
+    `compute` uses the first `used` eigenvalues, of which at least `lo` are known to lie
+    above the rcond cutoff: certified in `init`, or assumed if the solver is
+    `well_posed`. So if `lo == used` then it skips masking. The others are kept for the
+    null space. What `modes` holds is up to the solver.
+    """
+
+    eigenvalues: Array
+    modes: PyTree[Any]
+    lo: int = eqx.field(static=True)
+    used: int = eqx.field(static=True)
+    # Whether `modes` describes the complex conjugate of `Q`.
+    conjugated: bool = eqx.field(static=True)
+    packed_structures: PackedStructures
 
 
 class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]):
@@ -58,26 +65,14 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
     rcond: eqx.AbstractVar[Real[ArrayLike, ""] | None]
 
     @abc.abstractmethod
-    def _check_operator(self, operator: AbstractLinearOperator) -> None:
-        """Raises if this solver does not support `operator`, based on its tags and
-        structure.
-        """
-
-    @abc.abstractmethod
-    def _kept_rank(self, operator: AbstractLinearOperator) -> int | None:
-        """Returns how many eigenvalues `compute` uses, or `None` for all of them."""
-
-    @abc.abstractmethod
     def _decompose(
         self, operator: AbstractLinearOperator
-    ) -> tuple[Shaped[Array, " k"], PyTree[Any]]:
-        """Returns every eigenvalue, and whatever describes the modes. If `compute` does
-        not use them all, then those with the largest magnitudes should be first.
+    ) -> tuple[Shaped[Array, " k"], PyTree[Any], int]:
+        """Returns every eigenvalue, whatever describes the modes, and how many of the
+        eigenvalues `compute` uses. If that is not all of them, then those with the
+        largest magnitudes should be first. Raises if this solver does not support
+        `operator`, based on its tags and structure.
         """
-
-    @abc.abstractmethod
-    def _conj_modes(self, modes: PyTree[Any]) -> PyTree[Any]:
-        """Returns the complex conjugate of the modes."""
 
     @abc.abstractmethod
     def _divide(
@@ -110,26 +105,19 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
     ) -> EigenbasisState:
         del options
         check_rank_compat(self, operator)
-        self._check_operator(operator)
-        w, modes = self._decompose(operator)
-        kept_rank = self._kept_rank(operator)
-        w = check_rank_range(self, operator, w, kept_rank)
-        used = len(w) if kept_rank is None else kept_rank
-        lo, _ = rank_range(operator)
-        lo = used if self.assume_full_rank() else min(lo, used)
-        return (w, modes), eqxi.Static((lo, used)), pack_structures(operator)
+        w, modes, used = self._decompose(operator)
+        w = check_rank_range(self, operator, w, used)
+        lo = used if self.assume_full_rank() else min(min_rank(operator), used)
+        return EigenbasisState(w, modes, lo, used, False, pack_structures(operator))
 
     def _nonzero(self, state: EigenbasisState) -> Bool[Array, " used"]:
-        (w, modes), ranks, packed_structures = state
-        del modes
-        lo, used = ranks.value
-        if lo == used:
-            return jnp.ones(used, dtype=bool)
-        n, _ = size_and_dtype(packed_structures)
-        magnitudes = jnp.abs(w)
+        if state.lo == state.used:
+            return jnp.ones(state.used, dtype=bool)
+        n, _ = size_and_dtype(state.packed_structures)
+        magnitudes = jnp.abs(state.eigenvalues)
         rcond = resolve_rcond(self.rcond, n, n, magnitudes.dtype)
         cutoff = rcond * jnp.max(magnitudes, initial=0)
-        return above_cutoff(magnitudes[:used], cutoff)
+        return above_cutoff(magnitudes[: state.used], cutoff)
 
     def compute(
         self,
@@ -138,43 +126,56 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         options: dict[str, Any],
     ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
         del options
-        (w, modes), ranks, packed_structures = state
-        lo, used = ranks.value
-        vector = ravel_vector(vector, packed_structures)
-        divisor = w[:used]
+        vector = ravel_vector(vector, state.packed_structures)
+        divisor = state.eigenvalues[: state.used]
         nonzero = self._nonzero(state)
-        if lo != used:
+        if state.lo != state.used:
             divisor = jnp.where(nonzero, divisor, jnp.inf)
-        solution = self._divide(modes, divisor, vector)
-        solution = unravel_solution(solution, packed_structures)
+        if state.conjugated:
+            # `conj(Q) D conj(Q)^H b = conj(Q conj(D) Q^H conj(b))`
+            solution = self._divide(state.modes, divisor.conj(), vector.conj()).conj()
+        else:
+            solution = self._divide(state.modes, divisor, vector)
+        solution = unravel_solution(solution, state.packed_structures)
         return solution, RESULTS.successful, {"rank": jnp.sum(nonzero)}
 
     def transpose(self, state: EigenbasisState, options: dict[str, Any]):
         del options
-        (w, modes), ranks, packed_structures = state
         # `A^T = conj(Q) Λ conj(Q)^H`
-        packed_structures = transpose_packed_structures(packed_structures)
-        return ((w, self._conj_modes(modes)), ranks, packed_structures), {}
+        transpose_state = EigenbasisState(
+            state.eigenvalues,
+            state.modes,
+            state.lo,
+            state.used,
+            not state.conjugated,
+            transpose_packed_structures(state.packed_structures),
+        )
+        return transpose_state, {}
 
     def conj(self, state: EigenbasisState, options: dict[str, Any]):
         del options
-        (w, modes), ranks, packed_structures = state
         # `conj(A) = conj(Q) conj(Λ) conj(Q)^H`
-        return ((w.conj(), self._conj_modes(modes)), ranks, packed_structures), {}
+        conj_state = EigenbasisState(
+            state.eigenvalues.conj(),
+            state.modes,
+            state.lo,
+            state.used,
+            not state.conjugated,
+            state.packed_structures,
+        )
+        return conj_state, {}
 
     def slogdet(
         self, state: EigenbasisState, options: dict[str, Any]
     ) -> tuple[Array, Array]:
         del options
-        (w, _), ranks, packed_structures = state
-        _, used = ranks.value
         # Match `compute`: leave out (near-)zero eigenvalues, to return the
         # pseudodeterminant.
         nonzero = self._nonzero(state)
-        w = jnp.where(nonzero, w[:used], 1)
+        w = jnp.where(nonzero, state.eigenvalues[: state.used], 1)
         lad = jnp.sum(jnp.log(jnp.abs(w)))
         sign = jnp.prod(unit_phase(w))
-        _, dtype = size_and_dtype(packed_structures)
+        _, dtype = size_and_dtype(state.packed_structures)
         if jnp.iscomplexobj(w) and not jnp.issubdtype(dtype, jnp.complexfloating):
             # The complex eigenvalues of a real operator come in conjugate pairs.
             sign = jnp.sign(sign.real)
@@ -187,16 +188,22 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         space: Literal["row", "null"],
     ) -> AbstractLinearOperator | None:
         del options
-        (w, modes), ranks, packed_structures = state
-        lo, used = ranks.value
-        n, _ = size_and_dtype(packed_structures)
-        if lo == n:
+        n, dtype = size_and_dtype(state.packed_structures)
+        if state.lo == n:
             return None  # Never needed: the columns are independent.
-        nonzero = self._nonzero(state)
-        nonzero = jnp.concatenate([nonzero, jnp.zeros(len(w) - used, dtype=bool)])
-        return self._span(
-            modes, jnp.abs(w), nonzero, ranks.value, space, packed_structures
+        num_unused = len(state.eigenvalues) - state.used
+        nonzero = jnp.pad(self._nonzero(state), (0, num_unused))
+        basis = self._span(
+            state.modes,
+            jnp.abs(state.eigenvalues),
+            nonzero,
+            (state.lo, state.used),
+            space,
+            state.packed_structures,
         )
+        if state.conjugated and jnp.issubdtype(dtype, jnp.complexfloating):
+            basis = conj(basis)
+        return basis
 
 
 def size_and_dtype(packed_structures: PackedStructures) -> tuple[int, Any]:

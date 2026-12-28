@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import equinox as eqx
-import equinox.internal as eqxi
 import jax.numpy as jnp
 from jaxtyping import ArrayLike, Real
 
@@ -34,7 +33,7 @@ class Circulant(AbstractEigenbasisLinearSolver):
     well_posed: bool = False
     rcond: Real[ArrayLike, ""] | None = None
 
-    def _check_operator(self, operator: AbstractLinearOperator):
+    def _decompose(self, operator: AbstractLinearOperator):
         if operator.in_size() != operator.out_size():
             raise ValueError(
                 "`Circulant` may only be used for linear solves with square matrices"
@@ -43,39 +42,29 @@ class Circulant(AbstractEigenbasisLinearSolver):
             raise ValueError(
                 "`Circulant` may only be used for linear solves with circulant matrices"
             )
-
-    def _kept_rank(self, operator: AbstractLinearOperator) -> None:
-        return None
-
-    def _decompose(self, operator: AbstractLinearOperator):
-        # The modes are the Fourier modes, or their conjugates if the flag is set.
+        # The modes are the Fourier modes.
         column = first_column(operator)
-        modes = eqxi.Static(False)
-        if len(column) == 0:
+        n = len(column)
+        if n == 0:
             # `jnp.fft` rejects empty arrays.
-            return column, modes
-        if jnp.iscomplexobj(column):
-            return jnp.fft.fft(column), modes
-        # The other eigenvalues are the conjugates of these.
-        half = jnp.fft.rfft(column)
-        rest = jnp.flip(half[1 : (len(column) + 1) // 2]).conj()
-        return jnp.concatenate([half, rest]), modes
-
-    def _conj_modes(self, modes):
-        return eqxi.Static(not modes.value)
+            eigenvalues = column
+        elif jnp.iscomplexobj(column):
+            eigenvalues = jnp.fft.fft(column)
+        else:
+            # The other eigenvalues are the conjugates of these.
+            half = jnp.fft.rfft(column)
+            rest = jnp.flip(half[1 : (n + 1) // 2]).conj()
+            eigenvalues = jnp.concatenate([half, rest])
+        return eigenvalues, None, n
 
     def _divide(self, modes, divisor, vector):
         n = len(vector)
         if n == 0:
             return vector
-        if modes.value:
-            divisor, vector = divisor.conj(), vector.conj()
         if jnp.iscomplexobj(vector):
-            solution = jnp.fft.ifft(jnp.fft.fft(vector) / divisor)
-        else:
-            # The operator is real too, so half of the eigenvalues are redundant.
-            solution = jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
-        return solution.conj() if modes.value else solution
+            return jnp.fft.ifft(jnp.fft.fft(vector) / divisor)
+        # The operator is real too, so half of the eigenvalues are redundant.
+        return jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
 
     def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
         n, dtype = size_and_dtype(packed_structures)
@@ -88,8 +77,7 @@ class Circulant(AbstractEigenbasisLinearSolver):
                 # magnitude, and so are masked together.
                 c_hat = jnp.fft.fft(c, norm="ortho")
                 return c_hat.real - c_hat.imag
-            transform = jnp.fft.fft if modes.value else jnp.fft.ifft
-            return transform(c, norm="ortho")
+            return jnp.fft.ifft(c, norm="ortho")
 
         if space == "row":
             return flat_basis(synthesis, n, dtype, packed_structures, nonzero)

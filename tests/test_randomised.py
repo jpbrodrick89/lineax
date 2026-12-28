@@ -32,7 +32,7 @@ import lineax.internal as lxi
 import pytest
 from equinox.internal import ω
 
-from .helpers import solve_tol, tree_allclose
+from .helpers import solve_tol, tree_allclose, unpack_state
 
 
 def _make_matrix(getkey, m=20, n=20, dtype=jnp.float64):
@@ -100,20 +100,20 @@ def test_oversample(oversample, max_rank, sketch_size, getkey):
 
     operator = _make_operator(_make_matrix(getkey), max_rank)
     solver = lx.RandomisedHEVD(oversample=oversample)
-    (w, v), ranks, _ = solver.init(operator, {})
-    assert w.shape == (sketch_size,)
-    assert v.shape == (20, sketch_size)
-    assert ranks.value == (0, max_rank)
+    state = solver.init(operator, {})
+    assert state.eigenvalues.shape == (sketch_size,)
+    assert state.modes.shape == (20, sketch_size)
+    assert (state.lo, state.used) == (0, max_rank)
     check_solution(operator, solver, lx.HEVD())
 
     for m, n in ((30, 20), (20, 30)):
         operator = _make_operator(_make_matrix(getkey, m, n), max_rank)
         solver = lx.RandomisedSVD(oversample=oversample)
-        (u, s, vt), ranks, _ = solver.init(operator, {})
+        (u, s, vt), ranks = unpack_state(solver.init(operator, {}))
         assert u.shape == (m, sketch_size)
         assert s.shape == (sketch_size,)
         assert vt.shape == (sketch_size, n)
-        assert ranks.value == (0, max_rank)
+        assert ranks == (0, max_rank)
         check_solution(operator, solver, lx.SVD())
 
 
@@ -402,16 +402,16 @@ def test_target_rank_state(tags, target_rank, sketch_size, ranks, getkey):
     matrix = _make_matrix(getkey)
     operator = lx.MatrixLinearOperator(matrix, (lx.hermitian_tag, *tags))
     solver = lx.RandomisedHEVD(target_rank=target_rank)
-    (w, v), state_ranks, _ = solver.init(operator, {})
+    (w, v), state_ranks = unpack_state(solver.init(operator, {}))
     assert w.shape == (sketch_size,)
     assert v.shape == (20, sketch_size)
-    assert state_ranks.value == ranks
+    assert state_ranks == ranks
     solver = lx.RandomisedSVD(target_rank=target_rank)
-    (u, s, vt), state_ranks, _ = solver.init(operator, {})
+    (u, s, vt), state_ranks = unpack_state(solver.init(operator, {}))
     assert u.shape == (20, sketch_size)
     assert s.shape == (sketch_size,)
     assert vt.shape == (sketch_size, 20)
-    assert state_ranks.value == ranks
+    assert state_ranks == ranks
 
 
 @pytest.mark.parametrize("solver_cls", (lx.RandomisedHEVD, lx.RandomisedSVD))
@@ -741,7 +741,7 @@ def test_key(solver_cls, dense_solver, make_key, getkey):
     @jax.vmap
     def fn(key):
         solver = solver_cls(key=key)
-        (*_, v), _, _ = solver.init(_make_operator(matrix), {})
+        (*_, v), _ = unpack_state(solver.init(_make_operator(matrix), {}))
         return v, value_and_grad(matrix, vector, solver)
 
     v, out = fn(jr.split(make_key(0), 2))
@@ -783,8 +783,9 @@ def test_probes(solver_cls, dense_solver, getkey):
     few = jtu.tree_map(lambda x: x[..., :2], probes)
     with pytest.raises(ValueError, match="There are 2 `probes`, fewer than the 3"):
         solver_cls(probes=few).init(operator, {})
-    *_, ranks, _ = solver_cls(target_rank=2, probes=few).init(operator, {})
-    assert ranks.value == (0, 2)
+    state = solver_cls(target_rank=2, probes=few).init(operator, {})
+    _, ranks = unpack_state(state)
+    assert ranks == (0, 2)
 
     layout = "`probes` should have the structure of"
     for wrong in (

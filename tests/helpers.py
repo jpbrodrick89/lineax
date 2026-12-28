@@ -14,6 +14,7 @@
 
 import functools as ft
 import math
+from typing import Any
 
 import equinox as eqx
 import equinox.internal as eqxi
@@ -25,6 +26,7 @@ import jax.tree_util as jtu
 import lineax as lx
 import numpy as np
 from equinox.internal import ω
+from lineax._solver.eigenbasis import EigenbasisState
 
 
 def _zero_circulant_modes(column):
@@ -772,3 +774,13 @@ def jvp_jvp_impl(
             assert tree_allclose(t_out, true_t_out, atol=1e-4)
             assert tree_allclose(tt_out, true_tt_out, atol=1e-4)
             assert tree_allclose(minus_out, minus_true_out, atol=1e-4)
+
+
+def unpack_state(state) -> tuple[Any, tuple[int, int]]:
+    """The factors and the static `(lo, hi)` ranks from the private state of an SVD or
+    eigendecomposition solver.
+    """
+    if isinstance(state, EigenbasisState):
+        return (state.eigenvalues, state.modes), (state.lo, state.used)
+    factors, ranks, _ = state
+    return factors, ranks.value

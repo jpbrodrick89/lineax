@@ -39,7 +39,7 @@ class Diagonal(AbstractEigenbasisLinearSolver):
     well_posed: bool = False
     rcond: Real[ArrayLike, ""] | None = None
 
-    def _check_operator(self, operator: AbstractLinearOperator):
+    def _decompose(self, operator: AbstractLinearOperator):
         if operator.in_size() != operator.out_size():
             raise ValueError(
                 "`Diagonal` may only be used for linear solves with square matrices"
@@ -48,17 +48,11 @@ class Diagonal(AbstractEigenbasisLinearSolver):
             raise ValueError(
                 "`Diagonal` may only be used for linear solves with diagonal matrices"
             )
-
-    def _kept_rank(self, operator: AbstractLinearOperator) -> None:
-        return None
-
-    def _decompose(self, operator: AbstractLinearOperator):
         # The modes are the coordinate vectors.
         diag = diagonal(operator)
-        return (jnp.ones_like(diag) if has_unit_diagonal(operator) else diag), None
-
-    def _conj_modes(self, modes):
-        return modes
+        if has_unit_diagonal(operator):
+            diag = jnp.ones_like(diag)
+        return diag, None, len(diag)
 
     def _divide(self, modes, divisor, vector):
         return vector / divisor
