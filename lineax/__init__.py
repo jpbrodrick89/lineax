@@ -79,6 +79,7 @@ from ._solver import (
     Cholesky as Cholesky,
     Circulant as Circulant,
     Diagonal as Diagonal,
+    Eigenbasis as Eigenbasis,
     GMRES as GMRES,
     HEVD as HEVD,
     LSMR as LSMR,

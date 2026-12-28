@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import jax
 import jax.numpy as jnp
 from jaxtyping import ArrayLike, Real
 
@@ -55,8 +56,8 @@ class Diagonal(AbstractEigenbasisLinearSolver):
     def _divide(self, factors, divisor, vector):
         return vector / divisor
 
-    def _modes(self, factors, structure):
-        return IdentityLinearOperator(structure)
+    def _modes(self, eigenvalues, factors):
+        return IdentityLinearOperator(jax.eval_shape(lambda: eigenvalues))
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # The default rule is a single solve and an elementwise product: cheaper than

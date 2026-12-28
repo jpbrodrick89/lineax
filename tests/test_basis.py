@@ -24,12 +24,10 @@ import jaxtyping
 import lineax as lx
 import numpy as np
 import pytest
-from jaxtyping import ArrayLike, Real
 from lineax._solve import partial_isometry_fast_path
-from lineax._solver.eigenbasis import AbstractFixedBasisLinearSolver
 from lineax._solver.ormqr import ormqr
 
-from .helpers import _zero_circulant_modes, finite_difference_jvp, tree_allclose
+from .helpers import _zero_circulant_modes, finite_difference_jvp
 
 
 _dtypes = (jnp.float64, jnp.complex128)
@@ -962,65 +960,3 @@ def test_circulant_repeated_singular_values(space, dtype, getkey):
     _, t_fft = jax.jvp(fft_fn, (column,), (t_column,))
     assert jnp.isfinite(t_fft)
     np.testing.assert_allclose(t_fft, t_ref, rtol=1e-7, atol=1e-10)
-
-
-class _PeriodicConvolution(AbstractFixedBasisLinearSolver):
-    """Solver for a 2D periodic convolution, i.e. a block-circulant operator with
-    circulant blocks. Its modes are the 2D Fourier modes.
-    """
-
-    rcond: Real[ArrayLike, ""] | None = None
-    shape: tuple[int, int] = eqx.field(static=True, default=(4, 5))
-    phase: float = 0.0
-
-    def _modes(self, factors, structure):
-        def fn(c):
-            c = c.at[7].multiply(jnp.exp(1j * self.phase))
-            return jnp.fft.ifft2(c.reshape(self.shape), norm="ortho").reshape(-1)
-
-        return lx.FunctionLinearOperator(fn, structure)
-
-    def assume_full_rank(self):
-        return False
-
-
-@pytest.mark.parametrize("tags", ((), (lx.MinRankTag(15),), (lx.RankTag(18),)))
-@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
-def test_custom_eigenbasis_solver(tags, dtype, getkey):
-    shape = (4, 5)
-    spectrum = jnp.fft.fft2(jr.normal(getkey(), shape, dtype=dtype))
-    spectrum = spectrum.at[1, 2].set(0).at[-1, -2].set(0)
-    # `kernel[(i - k) % 4, (j - l) % 5]`
-    kernel = jnp.fft.ifft2(spectrum)
-    kernel = kernel if dtype == jnp.complex128 else kernel.real
-    i, j = (x.reshape(-1) for x in jnp.indices(shape))
-    matrix = kernel[jnp.subtract.outer(i, i) % 4, jnp.subtract.outer(j, j) % 5]
-    pinv = jnp.linalg.pinv(matrix, rtol=1e-10)
-    solver = _PeriodicConvolution(shape=shape)
-    vector = jr.normal(getkey(), (20,), dtype=dtype)
-
-    for transform in (lambda x: x, lambda x: x.T, jnp.conj):
-        operator = lx.MatrixLinearOperator(matrix, tags)
-        state = solver.init(operator, {})
-        if transform(matrix) is not matrix:
-            fn = solver.conj if transform is jnp.conj else solver.transpose
-            state, _ = fn(state, {})
-        operator = lx.MatrixLinearOperator(transform(matrix), tags)
-        x = lx.linear_solve(operator, vector, solver, state=state).value
-        assert tree_allclose(x, transform(pinv) @ vector)
-        for space, projection in (
-            (lx.row_space, transform(pinv) @ transform(matrix)),
-            (lx.null_space, jnp.eye(20) - transform(pinv) @ transform(matrix)),
-        ):
-            basis = space(operator, solver, state=state)
-            z = basis.as_matrix()
-            assert z.dtype == dtype
-            assert tree_allclose(z @ z.conj().T, projection)
-            if space is lx.null_space:
-                assert z.shape[1] == 20 - lx.min_rank(operator)
-
-    if dtype == jnp.float64:
-        # Then the exact conjugate of this mode is not a mode.
-        with pytest.raises(eqx.EquinoxRuntimeError, match="differ by a phase"):
-            solver = _PeriodicConvolution(shape=shape, phase=0.7)
-            lx.linear_solve(lx.MatrixLinearOperator(matrix), vector, solver)

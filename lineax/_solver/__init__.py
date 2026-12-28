@@ -20,6 +20,7 @@ from .circulant import Circulant as Circulant
 from .diagonal import Diagonal as Diagonal
 from .eigenbasis import (
     AbstractEigenbasisLinearSolver as AbstractEigenbasisLinearSolver,
+    Eigenbasis as Eigenbasis,
 )
 from .gmres import GMRES as GMRES
 from .hevd import (

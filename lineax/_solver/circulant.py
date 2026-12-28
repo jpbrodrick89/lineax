@@ -15,6 +15,7 @@
 import functools as ft
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jaxtyping import ArrayLike, Real
 
@@ -72,7 +73,9 @@ class Circulant(AbstractEigenbasisLinearSolver):
         # The operator is real too, so half of the eigenvalues are redundant.
         return jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
 
-    def _modes(self, factors, structure):
+    def _modes(self, eigenvalues, factors):
+        # The eigenvalues are complex even if the operator is real.
+        structure = jax.eval_shape(lambda: eigenvalues)
         return FunctionLinearOperator(ft.partial(jnp.fft.ifft, norm="ortho"), structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):

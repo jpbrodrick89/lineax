@@ -143,7 +143,7 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
         coefficients = jnp.matmul(v.conj().T, vector, precision=lax.Precision.HIGHEST)
         return jnp.matmul(v, coefficients / divisor, precision=lax.Precision.HIGHEST)
 
-    def _modes(self, factors, structure):
+    def _modes(self, eigenvalues, factors):
         return MatrixLinearOperator(factors)
 
     def slogdet_jvp(self, operator, t_operator, state, options):

@@ -22,10 +22,11 @@ import jax.numpy as jnp
 import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
 
-from .._misc import resolve_rcond, unit_phase
+from .._misc import filter_stop_gradient, resolve_rcond, unit_phase
 from .._operator import (
     AbstractLinearOperator,
     conj,
+    FunctionLinearOperator,
     is_diagonal,
     MatrixLinearOperator,
     min_rank,
@@ -97,14 +98,13 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
 
     @abc.abstractmethod
     def _modes(
-        self, factors: PyTree[Any], structure: jax.ShapeDtypeStruct
+        self, eigenvalues: Shaped[Array, " k"], factors: PyTree[Any]
     ) -> AbstractLinearOperator:
         """Returns the modes as a linear operator between flat arrays, with orthonormal
-        columns, one for each eigenvalue. `structure` is that of a complex vector of the
-        size of the operator, which suits Fourier modes. But the modes may be real.
+        columns, one for each eigenvalue.
 
-        If the operator is real, then the exact complex conjugate of every mode must
-        also be a mode.
+        They may be complex even if the operator is real, but then the exact complex
+        conjugate of every mode must also be a mode.
         """
 
     def init(
@@ -199,7 +199,7 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         if state.lo == n:
             return None  # Never needed: the columns are independent.
         basis = _eigenbasis(
-            self._modes(state.factors, _complex_structure(n, dtype)),
+            self._modes(state.eigenvalues, state.factors),
             jnp.abs(state.eigenvalues),
             self._nonzero(state),
             state.lo,
@@ -211,49 +211,126 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         return basis
 
 
-class AbstractFixedBasisLinearSolver(AbstractEigenbasisLinearSolver):
-    """Abstract base class for solvers whose modes are known in advance: they do not
-    depend on the operator, other than on its size. Only the modes need to be provided.
+class Eigenbasis(AbstractEigenbasisLinearSolver):
+    """Solver for operators with a known orthonormal basis of eigenvectors.
 
-    This trusts that the operator does have these modes.
+    Requires that `A = Q Λ Q^H`, for the given modes `Q` and a diagonal `Λ`. This only
+    needs to be told `Q`: it finds the eigenvalues with a single matrix-vector product
+    with `A`. Then `Ax = b` is solved by dividing by them, in the basis of the modes.
+
+    For example, the modes of a multi-dimensional periodic convolution are Fourier
+    modes. This is also useful for several operators that share the same eigenvectors.
+
+    This trusts that the operator does have these modes. If not, then the solution will
+    silently be incorrect.
+
+    This solver can handle singular operators (i.e. zero eigenvalues).
     """
+
+    modes: AbstractLinearOperator
+    well_posed: bool
+    rcond: Real[ArrayLike, ""] | None
+
+    def __init__(
+        self,
+        modes: AbstractLinearOperator,
+        *,
+        well_posed: bool = False,
+        rcond: Real[ArrayLike, ""] | None = None,
+    ):
+        """**Arguments:**
+
+        - `modes`: the linear operator `Q`, whose columns are the eigenvectors. These
+            must be orthonormal. Its output should have the structure of the vector `x`,
+            except that it may be complex even if that is real, as for Fourier modes. In
+            that case, the exact complex conjugate of every column must also be a
+            column. There may be fewer columns than the size of `x`, if the operator is
+            zero on everything orthogonal to them.
+        - `well_posed`: if `False`, then singular operators are accepted, and the
+            pseudoinverse solution is returned. If `True` then passing a singular
+            operator will cause an error to be raised instead.
+        - `rcond`: the relative cutoff for the pseudoinverse: eigenvalues whose
+            magnitude is at most `rcond` times the largest are treated as zero. Defaults to a
+            small multiple (currently 2) of `eps * N`, where `eps` is machine epsilon
+            and `N` is the size of the operator. Only used if `well_posed=False`.
+
+        Derivatives are not taken through `modes`. This is still correct if they depend
+        on the operator, as derivatives of the solution come from the operator itself.
+        """
+        self.modes = filter_stop_gradient(modes)
+        self.well_posed = well_posed
+        self.rcond = rcond
 
     def _decompose(self, operator: AbstractLinearOperator):
         n = operator.in_size()
         if n != operator.out_size():
             raise ValueError(
-                f"`{type(self).__name__}` may only be used for linear solves with "
-                "square matrices"
+                "`Eigenbasis` may only be used for linear solves with square matrices"
+            )
+        shapes = lambda x: jtu.tree_map(lambda y: y.shape, x)
+        if not (
+            shapes(self.modes.out_structure())
+            == shapes(operator.in_structure())
+            == shapes(operator.out_structure())
+        ):
+            raise ValueError(
+                "The output of the `modes` of `Eigenbasis` must have the same "
+                "structure as the input and output of the operator, other than its dtype."
+            )
+        k = self.modes.in_size()
+        if k > n or (k < n and self.well_posed):
+            raise ValueError(
+                f"`Eigenbasis` was given {k} modes, but the operator has size {n}. "
+                "There may only be fewer if the operator is singular, and "
+                "`well_posed=False`."
             )
         packed_structures = pack_structures(operator)
         _, dtype = size_and_dtype(packed_structures)
-        modes = self._modes(None, _complex_structure(n, dtype))
+        modes = self._flat_modes()
         # The sum of all the modes. Multiplying it by the operator multiplies each mode
         # by its eigenvalue.
-        x = _mv(modes, jnp.ones(n, dtype))
+        x = _mv(modes, jnp.ones(k, dtype))
         if jnp.iscomplexobj(x) and not jnp.issubdtype(dtype, jnp.complexfloating):
             tol = math.sqrt(jnp.finfo(dtype).eps)
             x = eqx.error_if(
                 x.real,
                 jnp.max(jnp.abs(x.imag), initial=0)
                 > tol * jnp.max(jnp.abs(x.real), initial=0),
-                f"lineax.{type(self).__name__}: the operator is real, but the "
-                "conjugates of its modes are not all modes. (They may differ by a "
-                "phase.)",
+                "lineax.Eigenbasis: the operator is real, but the conjugates of its "
+                "modes are not all modes. (They may differ by a phase.)",
             )
         y = operator.mv(unravel_solution(x, packed_structures))
         y = ravel_vector(y, packed_structures)
-        return _mv(conj(modes).T, y), None, n
+        return _mv(conj(modes).T, y), None, k
 
     def _divide(self, factors, divisor, vector):
-        n = len(vector)
-        modes = self._modes(factors, _complex_structure(n, vector.dtype))
+        modes = self._flat_modes()
         x = _mv(modes, _mv(conj(modes).T, vector) / divisor)
         return x if jnp.iscomplexobj(vector) else x.real
+
+    def _modes(self, eigenvalues, factors):
+        return self._flat_modes()
+
+    def _flat_modes(self) -> AbstractLinearOperator:
+        modes = self.modes
+        if isinstance(modes, MatrixLinearOperator):
+            return modes
+        packed_structures = pack_structures(modes)
+        k, dtype = size_and_dtype(packed_structures)
+        structure = jax.ShapeDtypeStruct((k,), dtype)
+
+        def fn(c):
+            x = modes.mv(unravel_solution(c, packed_structures))
+            return ravel_vector(x, packed_structures)
+
+        return FunctionLinearOperator(fn, structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         del operator, t_operator, state, options
         return None
+
+    def assume_full_rank(self):
+        return self.well_posed
 
 
 def _eigenbasis(
@@ -329,11 +406,6 @@ def _mv(modes: AbstractLinearOperator, x: Array) -> Array:
     if jnp.iscomplexobj(x) and not jnp.issubdtype(dtype, jnp.complexfloating):
         return modes.mv(x.real) + 1j * modes.mv(x.imag)
     return modes.mv(x.astype(dtype))
-
-
-def _complex_structure(n: int, dtype: Any) -> jax.ShapeDtypeStruct:
-    with jax.numpy_dtype_promotion("standard"):
-        return jax.ShapeDtypeStruct((n,), jnp.result_type(dtype, jnp.complex64))
 
 
 def size_and_dtype(packed_structures: PackedStructures) -> tuple[int, Any]:
