@@ -18,6 +18,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any, Literal, NewType, TYPE_CHECKING
 
+import equinox as eqx
 import equinox.internal as eqxi
 import jax
 import jax.lax as lax
@@ -26,13 +27,14 @@ import jax.tree_util as jtu
 import numpy as np
 from jaxtyping import Array, Bool, PyTree, Shaped
 
-from .._misc import strip_weak_dtype, structure_equal
+from .._misc import resolve_rcond, strip_weak_dtype, structure_equal
 from .._operator import (
     AbstractLinearOperator,
     FunctionLinearOperator,
     IdentityLinearOperator,
     linearise,
     max_rank,
+    rank_range,
 )
 from .._tags import partial_isometry_tag, unitary_tag
 from .ormqr import ormqr
@@ -40,6 +42,10 @@ from .ormqr import ormqr
 
 if TYPE_CHECKING:
     from .base import AbstractLinearSolver
+    from .circulant import Circulant
+    from .diagonal import Diagonal
+    from .hevd import AbstractHEVD
+    from .svd import AbstractSVD
 
 
 def preconditioner_and_y0(
@@ -160,33 +166,84 @@ def unravel_columns(
     return jtu.tree_unflatten(treedef, shaped)
 
 
-def min_rank_message(solver: str, lo: int, values: str) -> str:
-    """The error raised when fewer than `lo` of the `values` (e.g. "singular values")
-    lie above the rcond cutoff of `solver`.
+def above_cutoff(magnitudes: Array, cutoff: Array) -> Array:
+    """The mask of the values (e.g. singular values) that a pseudoinverse should not
+    treat as zero, given their `magnitudes`.
+
+    This is `magnitudes > cutoff`, except that it is true if either is `nan`. A `nan`
+    among the values usually makes the cutoff `nan` too, and `>` would then treat every
+    value as zero, and so hide it.
     """
-    return (
-        f"lineax.{solver}: the operator was declared (by its rank tags, or by "
-        f"composition rules) to have rank at least {lo}, but fewer than {lo} of its "
-        f"{values} lie above the rcond threshold in magnitude. Either the rank claim "
-        "is incorrect, or the operator is too ill-conditioned for its rank to be "
-        "resolved at this `rcond` (e.g. a composition of individually well-conditioned "
-        "factors). Remove/loosen the rank tag, decrease `rcond`, or set "
-        "`EQX_ON_ERROR=off` to skip this check."
-    )
+    # Not <, or this fails with a matrix of all-zeros.
+    return jnp.invert(magnitudes <= cutoff)
 
 
-def max_rank_message(solver: str, hi: int, value: str) -> str:
-    """The error raised when a `value` (e.g. "singular value") beyond the first `hi`
-    lies above the rcond cutoff of `solver`.
+def check_rank_range(
+    solver: "AbstractHEVD | AbstractSVD | Circulant | Diagonal",
+    operator: AbstractLinearOperator,
+    values: Array,
+    kept_rank: int | None = None,
+) -> Array:
+    """Returns `values`, but raises if the number of them that `solver` treats as
+    nonzero is not within the declared rank range of `operator`. These must be all of
+    its singular values (or its eigenvalues, if it is normal), or those of a sketch of
+    it, in any order. Does not raise for `nan`s, about which nothing is known.
+
+    If `kept_rank` is less than the declared upper bound then `solver` truncates to it
+    on purpose, so the upper bound is not checked, and a lower bound above it is checked
+    only up to it: if the operator has rank at least `lo > kept_rank`, then the
+    `kept_rank` values that a sketch keeps all lie above the cutoff (almost surely).
+
+    With `rcond=0`, no value is negligible because of its size, so there is no tolerance
+    with which to judge those that `solver` leaves out. So the upper bound is not
+    checked then either, unless `kept_rank` is `None`, for a solver that does not
+    truncate.
     """
-    return (
-        f"lineax.{solver}: the operator was declared (by its rank tags, or by "
-        f"composition rules) to have rank at most {hi}, but it has a {value} above "
-        "the rcond threshold beyond that rank. Truncating to the declared rank would "
-        "change the solution, so the rank claim appears to be incorrect. "
-        "Remove/loosen the rank tag, increase `rcond` if you intend a low-rank "
-        "approximation, or set `EQX_ON_ERROR=off` to skip this check."
+    (size,) = values.shape
+    lo, hi = rank_range(operator)
+    if kept_rank is not None and kept_rank < hi:
+        lo, hi = min(lo, kept_rank), size
+    if solver.assume_full_rank() or (lo == 0 and hi >= size):
+        return values
+    name = type(solver).__name__
+    magnitudes = jnp.abs(values)
+    rcond = resolve_rcond(
+        solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
     )
+    cutoff = rcond * jnp.max(magnitudes)
+    if lo == kept_rank:
+        hint = "use `rcond=0` if you are certain of the rank, "
+    else:
+        hint = ""
+    if lo > 0:
+        values = eqx.error_if(
+            values,
+            jnp.sum(magnitudes <= cutoff) > size - lo,
+            f"lineax.{name}: the operator was declared (by its rank tags, or by "
+            f"composition rules) to have rank at least {lo}, but fewer than {lo} of "
+            "its singular values lie above the rcond threshold. Either the rank claim "
+            "is incorrect, or the operator is too ill-conditioned for its rank to be "
+            "resolved at this `rcond` (e.g. a composition of individually "
+            "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond`, "
+            f"{hint}or set `EQX_ON_ERROR=off` to skip this check.",
+        )
+    if hi < size:
+        too_many = jnp.sum(magnitudes > cutoff) > hi
+        if kept_rank is not None:
+            # If `rcond` is a constant zero then XLA removes the check altogether.
+            too_many = too_many & (rcond > 0)
+        values = eqx.error_if(
+            values,
+            too_many,
+            f"lineax.{name}: the operator was declared (by its rank tags, or by "
+            f"composition rules) to have rank at most {hi}, but more than {hi} of its "
+            "singular values lie above the rcond threshold. Truncating to the declared "
+            "rank would change the solution, so the rank claim appears to be "
+            "incorrect. Remove/loosen the rank tag, increase `rcond` if you intend a "
+            f"low-rank approximation, {hint}or set `EQX_ON_ERROR=off` to skip this "
+            "check.",
+        )
+    return values
 
 
 def check_rank_compat(solver: "AbstractLinearSolver", operator: AbstractLinearOperator):

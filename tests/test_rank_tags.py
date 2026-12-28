@@ -18,6 +18,7 @@ import jax.extend.core as jax_core
 import jax.numpy as jnp
 import jax.random as jr
 import lineax as lx
+import numpy as np
 import pytest
 from lineax._tags import invert_tags
 
@@ -878,7 +879,104 @@ def test_full_rank_tag_skips_pseudoinverse_jvp_terms(solver, tag, getkey):
 
 
 # ---------------------------------------------------------------------------
-# Diagonal and Circulant: lower-bound verification and skipping the mask
+# HEVD: verification of semidefinite tags
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank_tags", ((), (lx.MaxRankTag(2),)))
+@pytest.mark.parametrize(
+    "tag, eigvals, match",
+    (
+        (lx.positive_semidefinite_tag, [5.0, 0, 0, -1e-6], "be positive semidefinite"),
+        (lx.negative_semidefinite_tag, [-5.0, 0, 0, 1e-6], "be negative semidefinite"),
+        (lx.semidefinite_tag, [5.0, 0, 0, -1e-6], "be semidefinite"),
+        (lx.semidefinite_tag, [-5.0, 0, 0, 1e-6], "be semidefinite"),
+    ),
+)
+def test_hevd_checks_semidefinite(tag, eigvals, match, rank_tags):
+    # The rank is as declared, so this is not caught by the check on that. Either the
+    # tag is wrong, or the small eigenvalue is roundoff error, and `rcond` is too small.
+    matrix = _hermitian_with_spectrum(jax.random.PRNGKey(0), eigvals)
+    operator = lx.MatrixLinearOperator(matrix, (tag, *rank_tags))
+    vector = jnp.arange(4.0) + 0.5
+    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
+        lx.linear_solve(operator, vector, lx.HEVD())
+    x = lx.linear_solve(operator, vector, lx.HEVD(rcond=1e-5)).value
+    assert jnp.allclose(x, jnp.linalg.pinv(matrix, rtol=1e-5) @ vector)
+
+
+def test_hevd_checks_semidefinite_order():
+    # The smallest eigenvalue can't be distinguished from the roundoff error in the one
+    # that should be zero.
+    matrix = jnp.diag(jnp.array([1.0, 1e-20, -1e-18]))
+    vector = jnp.ones(3)
+    psd = lx.positive_semidefinite_tag
+    exact = lx.MatrixLinearOperator(matrix, (psd, lx.RankTag(2)))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="larger in magnitude"):
+        lx.linear_solve(exact, vector, lx.HEVD(rcond=0.0))
+    # As the error suggests.
+    at_most = lx.MatrixLinearOperator(matrix, (psd, lx.MaxRankTag(2)))
+    x = lx.linear_solve(at_most, vector, lx.HEVD(rcond=1e-10)).value
+    assert jnp.allclose(x, jnp.array([1.0, 0.0, 0.0]))
+
+
+# ---------------------------------------------------------------------------
+# SVD and HEVD: `rcond=0` with a declared rank
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("traced", (False, True))
+@pytest.mark.parametrize("zero", (0, 0.0, np.float64(0)))
+@pytest.mark.parametrize(
+    "solver_type, tags",
+    (
+        (lx.SVD, ()),
+        (lx.HEVD, (lx.symmetric_tag,)),
+        (lx.HEVD, (lx.positive_semidefinite_tag,)),
+        (lx.HEVD, (lx.semidefinite_tag,)),
+    ),
+)
+def test_zero_rcond_uses_declared_rank(solver_type, tags, zero, traced):
+    # The second value is below the default cutoff, and the third is roundoff error.
+    matrix = jnp.diag(jnp.array([1.0, 1e-18, -1e-20, 0.0]))
+    vector = jnp.ones(4)
+    operator = lx.MatrixLinearOperator(matrix, (*tags, lx.RankTag(2)))
+
+    def solve(rcond):
+        if traced and rcond is not None:
+            rcond = jnp.asarray(rcond)
+        return _solve(rcond)
+
+    @eqx.filter_jit
+    def _solve(rcond):
+        return lx.linear_solve(operator, vector, solver_type(rcond=rcond)).value
+
+    with pytest.raises(eqx.EquinoxRuntimeError, match="at least 2(.|\n)*rcond=0"):
+        solve(None)
+    assert jnp.allclose(solve(zero), jnp.array([1.0, 1e18, 0.0, 0.0]), rtol=1e-5)
+    # Otherwise the values left out are checked.
+    with pytest.raises(eqx.EquinoxRuntimeError):
+        solve(1e-25)
+
+
+@pytest.mark.parametrize("max_rank", (1, 2))
+def test_zero_rcond_checks_semidefinite(max_rank):
+    psd = (lx.positive_semidefinite_tag, lx.MaxRankTag(max_rank))
+    operator = lx.MatrixLinearOperator(jnp.diag(jnp.array([-5.0, 0.0, 0.0, 1.0])), psd)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="be positive semidefinite"):
+        lx.linear_solve(operator, jnp.ones(4), lx.HEVD(rcond=0.0))
+
+
+def test_zero_rcond_checks_exact_zero():
+    operator = lx.MatrixLinearOperator(
+        jnp.diag(jnp.array([2.0, 1.0, 0.0, 0.0])), lx.RankTag(3)
+    )
+    with pytest.raises(eqx.EquinoxRuntimeError, match="at least 3"):
+        lx.linear_solve(operator, jnp.ones(4), lx.SVD(rcond=0.0))
+
+
+# ---------------------------------------------------------------------------
+# Diagonal and Circulant: verification of the bounds and skipping the mask
 # ---------------------------------------------------------------------------
 
 
@@ -914,11 +1012,10 @@ def test_diagonal_circulant_full_rank_skips_mask(solver_type, getkey):
         tagged = lx.TaggedLinearOperator(op, lx.MinRankTag(6))
     solver = solver_type()
     if solver_type is lx.Diagonal:
-        _, full_rank, _ = lx.Diagonal().init(tagged, {})
-        assert full_rank.value
+        _, ranks, _ = lx.Diagonal().init(tagged, {})
     else:
-        (_, _, min_rank), _ = lx.Circulant().init(tagged, {})
-        assert min_rank.value == 6
+        (_, _, ranks), _ = lx.Circulant().init(tagged, {})
+    assert ranks.value == (6, 6)
     vector = jax.random.normal(getkey(), (6,))
     sol = lx.linear_solve(tagged, vector, solver)
     assert jnp.allclose(sol.value, jnp.linalg.solve(matrix, vector))
@@ -929,10 +1026,13 @@ def test_diagonal_circulant_full_rank_skips_mask(solver_type, getkey):
 
 
 @pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))
-def test_diagonal_circulant_correct_min_rank_solves(solver_type, getkey):
-    # A genuinely rank-3 operator claimed to have rank at least 3: no error, and the
-    # usual masked pseudoinverse solve.
-    plain, tagged = _rank_deficient(solver_type, (lx.MinRankTag(3),))
+@pytest.mark.parametrize(
+    "tag", (lx.MinRankTag(3), lx.MaxRankTag(3), lx.MaxRankTag(4), lx.RankTag(3))
+)
+def test_diagonal_circulant_correct_rank_solves(solver_type, tag, getkey):
+    # A genuinely rank-3 operator with a correct bound: no error, and the usual masked
+    # pseudoinverse solve.
+    plain, tagged = _rank_deficient(solver_type, (tag,))
     vector = jax.random.normal(getkey(), (6,))
     x_plain = lx.linear_solve(plain, vector, solver_type()).value
     x_tagged = lx.linear_solve(tagged, vector, solver_type()).value
@@ -946,6 +1046,39 @@ def test_diagonal_circulant_raises_when_min_rank_too_large(solver_type, tag, get
     vector = jax.random.normal(getkey(), (6,))
     with pytest.raises(eqx.EquinoxRuntimeError):
         lx.linear_solve(tagged, vector, solver_type())
+
+
+@pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))
+@pytest.mark.parametrize("tag", (lx.MaxRankTag(0), lx.MaxRankTag(2), lx.RankTag(2)))
+@pytest.mark.parametrize("auto", (False, True))
+def test_diagonal_circulant_raises_when_max_rank_too_small(
+    solver_type, tag, auto, getkey
+):
+    # For the circulant, 2 also splits a pair of conjugate eigenvalues.
+    _, tagged = _rank_deficient(solver_type, (tag,))
+    solver = lx.AutoLinearSolver(well_posed=False) if auto else solver_type()
+    vector = jax.random.normal(getkey(), (6,))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="rank at most"):
+        lx.linear_solve(tagged, vector, solver)
+
+
+@pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))
+def test_diagonal_circulant_zero_operator_max_rank(solver_type):
+    op_type = {
+        lx.Diagonal: lx.DiagonalLinearOperator,
+        lx.Circulant: lx.CirculantLinearOperator,
+    }[solver_type]
+    op = lx.TaggedLinearOperator(op_type(jnp.zeros(4)), lx.MaxRankTag(0))
+    sol = lx.linear_solve(op, jnp.ones(4), solver_type())
+    assert jnp.array_equal(sol.value, jnp.zeros(4))
+
+
+def test_circulant_complex_max_rank(getkey):
+    eigvals = jnp.array([3.0, 2.0j, 0.0, 1.0 - 1.0j], dtype=jnp.complex128)
+    op = lx.CirculantLinearOperator(jnp.fft.ifft(eigvals))
+    lx.Circulant().init(lx.TaggedLinearOperator(op, lx.MaxRankTag(3)), {})
+    with pytest.raises(eqx.EquinoxRuntimeError, match="rank at most 2"):
+        lx.Circulant().init(lx.TaggedLinearOperator(op, lx.MaxRankTag(2)), {})
 
 
 @pytest.mark.parametrize("is_complex", (False, True))

@@ -32,13 +32,13 @@ from .._operator import (
     linearise,
     matmat,
     max_rank,
-    rank_range,
+    min_rank,
 )
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
-    max_rank_message,
-    min_rank_message,
+    above_cutoff,
+    check_rank_range,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -64,6 +64,59 @@ def _retained(state: _HEVDState) -> tuple[Array, Array]:
     (w, v), ranks, _ = state
     _, hi = ranks.value
     return w[:hi], v[:, :hi]
+
+
+def _check_semidefinite(
+    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array, num_used: int
+) -> Array:
+    """Returns the eigenvalues `w`, but raises if `operator` is declared to be
+    semidefinite and they are inconsistent with that. `w` should be ordered by magnitude
+    on the assumption that it is, and `compute` uses only the first `num_used`.
+    """
+    if not is_semidefinite(operator) or w.size == 0:
+        return w
+    name = type(solver).__name__
+    m = operator.in_size()
+    rcond = resolve_rcond(solver.rcond, m, m, w.dtype)
+    cutoff = rcond * jnp.max(jnp.abs(w))
+    used, unused = w[:num_used], w[num_used:]
+    # As for the rank (see `check_rank_range`), those left out must be negligible,
+    # except with a smaller `target_rank` or `rcond=0`.
+    check_unused = (num_used == max_rank(operator)) & (rcond > 0)
+    any_negative = jnp.any(used < -cutoff) | (check_unused & jnp.any(unused < -cutoff))
+    any_positive = jnp.any(used > cutoff) | (check_unused & jnp.any(unused > cutoff))
+    if is_positive_semidefinite(operator):
+        wrong, tag, found = any_negative, "positive semidefinite", "negative ones"
+    elif is_negative_semidefinite(operator):
+        wrong, tag, found = any_positive, "negative semidefinite", "positive ones"
+    else:
+        wrong, tag, found = any_negative & any_positive, "semidefinite", "both signs"
+    w = eqx.error_if(
+        w,
+        wrong,
+        f"lineax.{name}: the operator was declared (by its tags, or by composition "
+        f"rules) to be {tag}, but its eigenvalues above the rcond threshold in "
+        f"magnitude include {found}. Either the tag is incorrect, or these are due to "
+        "roundoff error and should be treated as zero. Remove the tag, increase "
+        "`rcond`, or set `EQX_ON_ERROR=off` to skip this check.",
+    )
+    if 0 < num_used < len(w):
+        # The order relied on the tag, so check that `compute` uses the largest.
+        largest_unused = jnp.max(jnp.abs(unused))
+        smallest_used = jnp.min(jnp.abs(used))
+        w = eqx.error_if(
+            w,
+            (largest_unused > smallest_used) & (largest_unused > cutoff),
+            f"lineax.{name}: the operator was declared (by its tags, or by composition "
+            f"rules) to be {tag}, but one of the eigenvalues beyond the first "
+            f"{num_used} (its declared rank, or `target_rank`) is larger in magnitude "
+            "than one of those. Either a tag is incorrect, or its smallest eigenvalues "
+            "can't be distinguished from roundoff error. In that case use a higher "
+            "precision, or increase `rcond` to treat them as zero (which needs a tag "
+            "that allows a lower rank, such as `lineax.MaxRankTag`, rather than "
+            "`lineax.RankTag`). Set `EQX_ON_ERROR=off` to skip this check.",
+        )
+    return w
 
 
 class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
@@ -95,55 +148,27 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             )
         # Ascending (signed) order. A sketch may hold fewer than `m` eigenpairs.
         w, v = self._eigh(operator)
-        lo, hi = rank_range(operator)
-        # Less than `hi` with a smaller `target_rank`. That truncates on purpose, so
-        # the upper bound is not checked, and a lower bound above it is checked only up
-        # to it: if the operator has rank at least `lo > r`, then the `r` values that a
-        # sketch keeps all lie above the cutoff (almost surely).
         r = self._kept_rank(operator)
-        lo = min(lo, r)
-        m = v.shape[0]
-        if lo > 0 or r < w.shape[0]:
-            # Check the declared bounds against the cutoff that `compute` masks at.
-            # (`w` is nonempty, as `0 < lo` or `r < w.shape[0]`.)
-            rcond = resolve_rcond(self.rcond, m, m, w.dtype) * jnp.max(jnp.abs(w))
-            name = type(self).__name__
-            if lo > 0:
-                w = eqx.error_if(
-                    w,
-                    jnp.sum(jnp.abs(w) > rcond) < lo,
-                    min_rank_message(name, lo, "eigenvalues"),
-                )
-            if r < w.shape[0]:
-                # `compute` truncates to a leading slice, so order the eigenpairs by
-                # descending magnitude, as cheaply as the tags allow.
-                if r < hi:
-                    # A smaller `target_rank` skips the check below, which would catch
-                    # a mistagged PSD/NSD operator, so don't rely on the tags.
-                    order = jnp.argsort(jnp.abs(w))[::-1]
-                    w, v = w[order], v[:, order]
-                elif is_positive_semidefinite(operator):
-                    w, v = w[::-1], v[:, ::-1]
-                elif is_negative_semidefinite(operator):
-                    pass  # Already descending in magnitude.
-                elif is_semidefinite(operator):
-                    # The largest magnitudes are at one end or the other.
-                    is_nsd = jnp.abs(w[0]) > jnp.abs(w[-1])
-                    w = jnp.where(is_nsd, w, w[::-1])
-                    v = jnp.where(is_nsd, v, v[:, ::-1])
-                else:
-                    order = jnp.argsort(jnp.abs(w))[::-1]
-                    w, v = w[order], v[:, order]
-                if r == hi:
-                    # This also catches a mistagged PSD/NSD operator, whose large
-                    # eigenvalues would sit on the truncated side.
-                    w = eqx.error_if(
-                        w,
-                        jnp.max(jnp.abs(w[r:])) > rcond,
-                        max_rank_message(name, r, "eigenvalue"),
-                    )
+        w = check_rank_range(self, operator, w, r)
+        if r < len(w):
+            # `compute` uses only the first `r`, so put the largest first, as cheaply as
+            # the tags (checked below) allow.
+            if is_positive_semidefinite(operator):
+                w, v = w[::-1], v[:, ::-1]
+            elif is_negative_semidefinite(operator):
+                pass  # Already descending in magnitude.
+            elif is_semidefinite(operator):
+                # The largest magnitudes are at one end or the other.
+                is_nsd = jnp.abs(w[0]) > jnp.abs(w[-1])
+                w = jnp.where(is_nsd, w, w[::-1])
+                v = jnp.where(is_nsd, v, v[:, ::-1])
+            else:
+                order = jnp.argsort(jnp.abs(w))[::-1]
+                w, v = w[order], v[:, order]
+        w = _check_semidefinite(self, operator, w, r)
+        ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
-        return (w, v), eqxi.Static((lo, r)), packed_structures
+        return (w, v), eqxi.Static(ranks), packed_structures
 
     def compute(
         self,
@@ -168,8 +193,7 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             if w.size > 0:
                 # Eigenvalues are signed and not magnitude-sorted; scale by max |w|.
                 rcond = rcond * jnp.max(abs_w)
-            # Not >=, or this fails with a matrix of all-zeros.
-            mask = abs_w > rcond
+            mask = above_cutoff(abs_w, rcond)
             rank = mask.sum()
             safe_w = jnp.where(mask, w, 1)
             w_inv = jnp.where(mask, jnp.array(1.0) / safe_w, 0).astype(v.dtype)
@@ -207,7 +231,7 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             threshold = jnp.array(rcond, dtype=w.dtype) * jnp.max(abs_w)
         else:
             threshold = jnp.array(rcond, dtype=w.dtype)
-        mask = abs_w > threshold
+        mask = above_cutoff(abs_w, threshold)
         safe_w = jnp.where(mask, w, 1.0)
         # Eigenvalues are real, so `sign` is +/-1; take the eigenvectors' dtype so a
         # complex (Hermitian) operator yields a complex `sign`, matching
@@ -259,6 +283,9 @@ class HEVD(AbstractHEVD):
     the pseudoinverse solution. This is the optimised Hermitian analogue of
     [`lineax.SVD`][].
 
+    If the operator is tagged as positive/negative semidefinite, then an error is raised
+    if any eigenvalue of the wrong sign is above the `rcond` threshold in magnitude.
+
     If the operator is large and known to be low-rank then [`lineax.RandomisedHEVD`][]
     is usually faster, and uses only matrix-vector products.
     """
@@ -278,7 +305,11 @@ HEVD.__init__.__doc__ = """**Arguments**:
     (currently 2) of `eps * N`, where `eps` is machine epsilon and `(N, N)` is the shape
     of the operator. This is not small for large operators in single precision (about
     0.02 for `N = 100000`), so consider passing a smaller value for those. A negative
-    value is replaced with machine epsilon.
+    value is replaced with machine epsilon. If the
+    exact rank `r` of the operator is declared (with [`lineax.RankTag`][]), then pass
+    `0` to always use the `r` largest, however small. The others are then assumed to be
+    roundoff error, and are not checked. Don't do this with only an upper bound on the
+    rank, as any roundoff error within it is then used.
 """
 
 

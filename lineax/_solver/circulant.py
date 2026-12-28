@@ -28,9 +28,10 @@ from .._operator import AbstractLinearOperator, first_column, is_circulant, rank
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
+    above_cutoff,
     check_rank_compat,
+    check_rank_range,
     flat_basis,
-    min_rank_message,
     pack_structures,
     PackedStructures,
     ravel_vector,
@@ -39,11 +40,12 @@ from .misc import (
 )
 
 
-# `(eigenvalues, is_complex, min_rank)`. `init` certifies that at least `min_rank` of
-# the eigenvalues lie above the rcond cutoff. If that is all of them, then `compute`
-# need not mask out (near-)zero ones.
+# `(eigenvalues, is_complex, ranks)`. `ranks` is the operator's rank range `(lo, hi)`,
+# as certified in `init` unless the solver is `well_posed`. If it is full rank then
+# `compute` need not mask out (near-)zero eigenvalues. Unlike for `SVD` and `HEVD`,
+# knowing any other rank exactly does not avoid this, as the eigenvalues are not sorted.
 _CirculantState: TypeAlias = tuple[
-    tuple[Array, eqxi.Static[bool], eqxi.Static[int]], PackedStructures
+    tuple[Array, eqxi.Static[bool], eqxi.Static[tuple[int, int]]], PackedStructures
 ]
 
 
@@ -101,32 +103,23 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
             eigenvalues = jnp.fft.fft(column)
         else:
             eigenvalues = jnp.fft.rfft(column)
-        lo, _ = rank_range(operator)
-        if not self.well_posed and lo > 0:
-            # `compute` masks out eigenvalues `|λ_i| <= rcond * max|λ|`, so an operator
-            # declared to have rank at least `lo` must have at least `lo` eigenvalues
-            # surviving that mask (counting the conjugate pairs that `rfft` stores
-            # once).
-            rcond = resolve_rcond(self.rcond, n, n, eigenvalues.dtype)
-            abs_eig = jnp.abs(eigenvalues)
-            survives = abs_eig > rcond * jnp.max(abs_eig)
-            if is_complex:
-                rank = jnp.sum(survives)
-            else:
-                rank = jnp.sum(jnp.where(survives, _multiplicity(len(abs_eig), n), 0))
-            eigenvalues = eqx.error_if(
-                eigenvalues,
-                rank < lo,
-                min_rank_message("Circulant", lo, "eigenvalues"),
-            )
+        ranks = rank_range(operator)
+        if is_complex:
+            eigenvalues = check_rank_range(self, operator, eigenvalues)
+        else:
+            # `rfft` stores only one of each pair of conjugate eigenvalues, so append
+            # the others for the check.
+            num_stored = len(eigenvalues)
+            conjugates = eigenvalues[1 : (n + 1) // 2].conj()
+            eigenvalues = jnp.concatenate([eigenvalues, conjugates])
+            eigenvalues = check_rank_range(self, operator, eigenvalues)
+            eigenvalues = eigenvalues[:num_stored]
         # If the operator is known to be full rank, every eigenvalue is certified above
         # the cutoff by the check above. (Note that this means an ill-conditioned
         # operator tagged as full rank raises an error, rather than being silently
         # masked as an untagged one would be.)
-        min_rank = eqxi.Static(0 if self.well_posed else lo)
-        return (eigenvalues, eqxi.Static(is_complex), min_rank), pack_structures(
-            operator
-        )
+        static = eqxi.Static(is_complex), eqxi.Static(ranks)
+        return (eigenvalues, *static), pack_structures(operator)
 
     def compute(
         self,
@@ -134,7 +127,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         vector: PyTree[Array],
         options: dict[str, Any],
     ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
-        (eigenvalues, is_complex, min_rank), packed_structures = state
+        (eigenvalues, is_complex, ranks), packed_structures = state
         del state, options
         vector = ravel_vector(vector, packed_structures)
         if is_complex.value:
@@ -146,12 +139,11 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         vector_fft = fft_fn(vector)
 
         size = len(vector)
-        if not (self.well_posed or min_rank.value == size):
+        if not (self.well_posed or ranks.value[0] == size):
             rcond = resolve_rcond(self.rcond, size, size, eigenvalues.dtype)
             abs_eig = jnp.abs(eigenvalues)
-            eigenvalues = jnp.where(
-                abs_eig > rcond * jnp.max(abs_eig), eigenvalues, jnp.inf
-            )  # pyright: ignore
+            mask = above_cutoff(abs_eig, rcond * jnp.max(abs_eig))
+            eigenvalues = jnp.where(mask, eigenvalues, jnp.inf)  # pyright: ignore
 
         solution = ifft_fn(vector_fft / eigenvalues)
         solution = unravel_solution(solution, packed_structures)
@@ -159,7 +151,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
 
     def transpose(self, state: _CirculantState, options: dict[str, Any]):
         del options
-        (eigenvalues, is_complex, min_rank), packed_structures = state
+        (eigenvalues, is_complex, ranks), packed_structures = state
         transposed_packed_structures = transpose_packed_structures(packed_structures)
         # Transposing reverses the column, `c[(-k) % n]`, and reversal negates the
         # frequency index: `λ_k -> λ_{-k}`. `rfft` keeps only half the spectrum, on
@@ -169,7 +161,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         else:
             transpose_freq = jnp.conjugate(eigenvalues)
         transpose_state = (
-            (transpose_freq, is_complex, min_rank),
+            (transpose_freq, is_complex, ranks),
             transposed_packed_structures,
         )
         transpose_options = {}
@@ -177,12 +169,12 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
 
     def conj(self, state: _CirculantState, options: dict[str, Any]):
         del options
-        (eigenvalues, is_complex, min_rank), packed_structures = state
+        (eigenvalues, is_complex, ranks), packed_structures = state
         # Conjugating the column conjugates the eigenvalues and, as in `transpose`,
         # negates the frequency index. A real column is its own conjugate.
         if is_complex.value:
             conj_eig = cyclic_reverse(jnp.conjugate(eigenvalues))
-            conj_state = ((conj_eig, is_complex, min_rank), packed_structures)
+            conj_state = ((conj_eig, is_complex, ranks), packed_structures)
         else:
             conj_state = state
         conj_options = {}
@@ -192,7 +184,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         self, state: _CirculantState, options: dict[str, Any]
     ) -> tuple[Array, Array]:
         del options
-        (eigenvalues, is_complex, min_rank), packed_structures = state
+        (eigenvalues, is_complex, ranks), packed_structures = state
         # A circulant matrix is diagonalised by the DFT, so its determinant is the
         # product of its eigenvalues (the FFT of the first column).
         leaves, treedef = packed_structures.value
@@ -201,7 +193,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         abs_eig = jnp.abs(eigenvalues)
         # Certified nonsingular, either by the solver or by a full-rank tag: no masking,
         # and an exactly-zero eigenvalue gives a zero sign.
-        exact = self.assume_full_rank() or min_rank.value == n
+        exact = self.assume_full_rank() or ranks.value[0] == n
         if exact:
             mask = jnp.ones(abs_eig.shape, dtype=bool)
         else:
@@ -210,7 +202,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
             # masked together and the completion below stays consistent.
             rcond = resolve_rcond(self.rcond, n, n, eigenvalues.dtype)
             threshold = jnp.array(rcond, dtype=abs_eig.dtype) * jnp.max(abs_eig)
-            mask = abs_eig > threshold
+            mask = above_cutoff(abs_eig, threshold)
         log_abs = jnp.where(mask, jnp.log(jnp.where(mask, abs_eig, 1.0)), 0.0)
         if is_complex.value:
             # `fft` stores all `n` eigenvalues, each with multiplicity one.
@@ -251,11 +243,11 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
         space: Literal["row", "null"],
     ) -> AbstractLinearOperator | None:
         del options
-        (eigenvalues, is_complex, min_rank), packed_structures = state
+        (eigenvalues, is_complex, ranks), packed_structures = state
         leaves, treedef = packed_structures.value
         _, in_structure = jtu.tree_unflatten(treedef, leaves)
         n = sum(math.prod(x.shape) for x in jtu.tree_leaves(in_structure))
-        if self.well_posed or min_rank.value == n:
+        if self.well_posed or ranks.value[0] == n:
             return None  # Never needed: the columns are independent.
         # The subspaces are spanned by the Fourier modes whose eigenvalues lie on the
         # right side of the same cutoff as `compute`.
@@ -287,7 +279,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
 
         # At least `min_rank` modes are not in the null space, so leave out those with
         # the largest eigenvalues.
-        size = n - min_rank.value
+        size = n - ranks.value[0]
         indices = jnp.argsort(abs_eig)[:size]
 
         def null_modes(c):

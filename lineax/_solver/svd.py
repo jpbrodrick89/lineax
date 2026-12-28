@@ -15,7 +15,6 @@
 import abc
 from typing import Any, Literal, TypeAlias
 
-import equinox as eqx
 import equinox.internal as eqxi
 import jax.lax as lax
 import jax.numpy as jnp
@@ -28,13 +27,13 @@ from .._operator import (
     linearise,
     matmat,
     max_rank,
-    rank_range,
+    min_rank,
 )
 from .._solution import RESULTS
 from .base import AbstractDirectLinearSolver
 from .misc import (
-    max_rank_message,
-    min_rank_message,
+    above_cutoff,
+    check_rank_range,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -90,32 +89,11 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
     def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
         del options
         u, s, vt = self._svd(operator)
-        lo, hi = rank_range(operator)
-        # Less than `hi` with a smaller `target_rank`. That truncates on purpose, so
-        # the upper bound is not checked, and a lower bound above it is checked only up
-        # to it: if the operator has rank at least `lo > r`, then the `r` values that a
-        # sketch keeps all lie above the cutoff (almost surely).
         r = self._kept_rank(operator)
-        lo = min(lo, r)
-        check_hi = r == hi and hi < s.shape[0]
-        if lo > 0 or check_hi:
-            # Check the declared bounds against the cutoff that `compute` masks at.
-            # (`s` is nonempty, as `0 < lo <= size` or `hi < size`.)
-            m, n = u.shape[0], vt.shape[1]
-            rcond = resolve_rcond(self.rcond, n, m, s.dtype) * s[0]
-            name = type(self).__name__
-            # `s` is descending, so `s[lo - 1]` certifies the leading `lo`, and `s[hi]`
-            # the trailing ones that `compute` truncates.
-            if lo > 0:
-                s = eqx.error_if(
-                    s, s[lo - 1] <= rcond, min_rank_message(name, lo, "singular values")
-                )
-            if check_hi:
-                s = eqx.error_if(
-                    s, s[hi] > rcond, max_rank_message(name, hi, "singular value")
-                )
+        s = check_rank_range(self, operator, s, r)
+        ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
-        return (u, s, vt), eqxi.Static((lo, r)), packed_structures
+        return (u, s, vt), eqxi.Static(ranks), packed_structures
 
     def compute(
         self,
@@ -139,8 +117,7 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
             rcond = jnp.array(rcond, dtype=s.dtype)
             if s.size > 0:
                 rcond = rcond * s[0]
-            # Not >=, or this fails with a matrix of all-zeros.
-            mask = s > rcond
+            mask = above_cutoff(s, rcond)
             rank = mask.sum()
             safe_s = jnp.where(mask, s, 1)
             s_inv = jnp.where(mask, jnp.array(1.0) / safe_s, 0).astype(u.dtype)
@@ -175,7 +152,7 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
             threshold = rcond_arr * s[0]
         else:
             threshold = rcond_arr
-        mask = s > threshold
+        mask = above_cutoff(s, threshold)
         # Log-pseudodeterminant: sum of logs of non-zero singular values only.
         # Zero singular values (below threshold) contribute 0 via log(1) = 0.
         # For full-rank operators this equals the true logabsdet.
@@ -250,7 +227,11 @@ SVD.__init__.__doc__ = """**Arguments**:
     the shape of the operator. (I.e. `N` is the output size and `M` is the input size.)
     This is not small for large operators in single precision (about 0.02 for
     `N = 100000`), so consider passing a smaller value for those. A negative value is
-    replaced with machine epsilon.
+    replaced with machine epsilon. If the
+    exact rank `r` of the operator is declared (with [`lineax.RankTag`][]), then pass
+    `0` to always use the `r` largest, however small. The others are then assumed to be
+    roundoff error, and are not checked. Don't do this with only an upper bound on the
+    rank, as any roundoff error within it is then used.
 """
 
 
