@@ -124,6 +124,9 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         if state.lo == state.used:
             return jnp.ones(state.used, dtype=bool)
         n, _ = size_and_dtype(state.packed_structures)
+        if isinstance(self.rcond, (int, float)) and self.rcond == 0:
+            # Skip finding the largest, which is slow compared to e.g. an FFT.
+            return state.eigenvalues[: state.used] != 0
         magnitudes = jnp.abs(state.eigenvalues)
         rcond = resolve_rcond(self.rcond, n, n, magnitudes.dtype)
         cutoff = rcond * jnp.max(magnitudes, initial=0)
@@ -335,7 +338,7 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         if is_half_spectrum:
             # There are `n - k` pairs, unless the above raises an error.
             self._multiplicity = multiplicity
-            self._pairs = jnp.argsort(multiplicity, descending=True)[: n - k]
+            (self._pairs,) = jnp.nonzero(multiplicity == 2, size=n - k, fill_value=0)
         else:
             self._multiplicity = self._pairs = None
 
@@ -567,7 +570,7 @@ def _expand_half_spectrum(
     needs_real = is_pair | (index <= partner)
     needs_imag = is_pair | (index > partner)
     needed = jnp.concatenate([needs_real, needs_imag])
-    chosen = jnp.argsort(jnp.invert(needed), stable=True)[:n]
+    (chosen,) = jnp.nonzero(needed, size=n, fill_value=0)
     chosen = eqx.error_if(
         chosen,
         jnp.sum(needed) != n,
