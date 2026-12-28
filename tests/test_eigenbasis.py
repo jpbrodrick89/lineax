@@ -222,19 +222,73 @@ def test_matches_circulant(n, getkey):
         )
         return x, slogdet, t_x, t_logabsdet
 
-    for well_posed in (True, False):
-        modes = _half_spectrum_modes((n,))
-        out = solve(lx.Eigenbasis(modes, well_posed=well_posed))
+    def eigenvalues(operator):
+        return jnp.fft.rfft(lx.first_column(operator))
+
+    for well_posed, norm, fn in (
+        (True, "ortho", None),
+        (False, "backward", None),
+        (True, "backward", eigenvalues),
+        (False, "ortho", eigenvalues),
+    ):
+        modes = _half_spectrum_modes((n,), norm)
+        out = solve(lx.Eigenbasis(modes, eigenvalues=fn, well_posed=well_posed))
         assert tree_allclose(out, solve(lx.Circulant(well_posed=well_posed)))
 
 
 def test_invalid_half_spectrum(getkey):
     operator = lx.CirculantLinearOperator(jr.normal(getkey(), (6,)))
     vector = jnp.ones(6)
-    solver = lx.Eigenbasis(_half_spectrum_modes((6,), norm="backward"))
-    with pytest.raises(eqx.EquinoxRuntimeError, match="not a half spectrum"):
-        lx.linear_solve(operator, vector, solver)
+    fn = lambda c: jnp.fft.irfft(c.at[1].multiply(1.1), n=6)
+    structure = jax.ShapeDtypeStruct((4,), jnp.complex128)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="have the same norm"):
+        lx.Eigenbasis(lx.FunctionLinearOperator(fn, structure))
     solver = lx.Eigenbasis(_half_spectrum_modes((6,)))
     operator = lx.CirculantLinearOperator(jr.normal(getkey(), (6,), jnp.complex128))
     with pytest.raises(ValueError, match="only be used for a real operator"):
         lx.linear_solve(operator, vector.astype(jnp.complex128), solver)
+
+
+def _cosine_modes(shape, dtype=jnp.float64):
+    fn = ft.partial(jax.scipy.fft.idctn, norm="ortho")
+    return lx.FunctionLinearOperator(fn, jax.ShapeDtypeStruct(shape, dtype))
+
+
+def _neumann_laplacian(x):
+    p = jnp.pad(x, 1, mode="edge")
+    return 4 * x - p[:-2, 1:-1] - p[2:, 1:-1] - p[1:-1, :-2] - p[1:-1, 2:]
+
+
+def _neumann_eigenvalues(shape):
+    x, y = (4 * jnp.sin(jnp.pi * jnp.arange(0.0, n) / (2 * n)) ** 2 for n in shape)
+    return x[:, None] + y[None]
+
+
+@pytest.mark.parametrize("known", (False, True))
+@pytest.mark.parametrize("modes_scale", (1.0, 3.0))
+def test_neumann_laplacian(known, modes_scale, getkey):
+    shape = (6, 7)
+    structure = jax.ShapeDtypeStruct(shape, jnp.float64)
+    tags = (lx.symmetric_tag, lx.RankTag(41))
+    operator = lx.FunctionLinearOperator(_neumann_laplacian, structure, tags)
+    vector = jr.normal(getkey(), shape)
+    modes = _cosine_modes(shape)
+    scaled = lx.FunctionLinearOperator(lambda c: modes_scale * modes.mv(c), structure)
+    if known:
+        solver = lx.Eigenbasis(
+            scaled, eigenvalues=lambda _: _neumann_eigenvalues(shape), rcond=0
+        )
+    else:
+        solver = lx.Eigenbasis(scaled)
+    x = lx.linear_solve(operator, vector, solver).value
+    assert tree_allclose(_neumann_laplacian(x), vector - jnp.mean(vector))
+    assert tree_allclose(jnp.mean(x), jnp.array(0.0))
+    z = lx.null_space(operator, solver).as_matrix()
+    assert tree_allclose(z @ z.T, jnp.full((42, 42), 1 / 42))
+
+
+def test_invalid_eigenvalues():
+    operator = lx.MatrixLinearOperator(jnp.eye(3))
+    solver = lx.Eigenbasis(operator, eigenvalues=lambda _: jnp.ones(2))
+    with pytest.raises(ValueError, match="return the same structure"):
+        lx.linear_solve(operator, jnp.ones(3), solver)

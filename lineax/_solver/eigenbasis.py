@@ -14,6 +14,7 @@
 
 import abc
 import math
+from collections.abc import Callable
 from typing import Any, Literal
 
 import equinox as eqx
@@ -220,57 +221,123 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
 
 
 class Eigenbasis(AbstractEigenbasisLinearSolver):
-    """Solver for operators with a known orthonormal basis of eigenvectors.
+    """Solver for operators with a known orthogonal basis of eigenvectors.
 
-    Requires that `A = Q Λ Q^H`, for the given modes `Q` and a diagonal `Λ`. This only
-    needs to be told `Q`: it finds the eigenvalues with a single matrix-vector product
-    with `A`. Then `Ax = b` is solved by dividing by them, in the basis of the modes.
-
-    For example, the modes of a multi-dimensional periodic convolution are Fourier
-    modes. This is also useful for several operators that share the same eigenvectors.
+    Requires that `A = Q Λ Q^-1`, for the given orthogonal modes `Q` and a diagonal `Λ`.
+    Then `Ax = b` is solved by dividing by the eigenvalues `Λ`, in the basis of the
+    modes. For example, the modes of a multi-dimensional periodic convolution are
+    Fourier modes. This is also useful for several operators that share the same
+    eigenvectors.
 
     This trusts that the operator does have these modes. If not, then the solution will
     silently be incorrect.
 
     This solver can handle singular operators (i.e. zero eigenvalues).
+
+    !!! tip
+
+        Creating this solver applies the modes, to find their norm. So create it once
+        and reuse it, rather than creating it inside a loop.
     """
 
     modes: AbstractLinearOperator
+    eigenvalues: Callable[[AbstractLinearOperator], PyTree[Array]] | None
     well_posed: bool
     rcond: Real[ArrayLike, ""] | None
+    # `Q^H`. This is built only once as e.g. that of `jax.scipy.fft.idct` has constants
+    # that are expensive to compute, and would otherwise be recomputed for every solve.
+    _adjoint: AbstractLinearOperator
+    # `Q 1`. Only used if `eigenvalues` is `None`.
+    _sum: Array | None
+    _sum_is_real: Bool[Array, ""]
+    # The square of the norm of every mode.
+    _square_norm: Real[Array, ""]
+    # Only for a half spectrum: how many modes each coefficient stands for, and the
+    # indices of those that stand for two.
+    _multiplicity: Array | None
+    _pairs: Array | None
 
     def __init__(
         self,
         modes: AbstractLinearOperator,
         *,
+        eigenvalues: Callable[[AbstractLinearOperator], PyTree[Array]] | None = None,
         well_posed: bool = False,
         rcond: Real[ArrayLike, ""] | None = None,
     ):
         """**Arguments:**
 
         - `modes`: the linear operator `Q`, whose columns are the eigenvectors. These
-            must be orthonormal. Its output should have the structure of the vector `x`,
-            except that it may be complex even if that is real, as for Fourier modes. In
-            that case, the exact complex conjugate of every column must also be a
-            column. There may be fewer columns than the size of `x`, if the operator is
-            zero on everything orthogonal to them. For Fourier modes and a real
-            operator, this may also be the inverse of a real FFT, such as
-            `jax.numpy.fft.irfft` with `norm="ortho"`, which is up to twice as fast.
+            must be orthogonal to within roundoff error, and all have the same norm.
+            Its output should have the structure of the vector `x`, except that it may
+            be complex even if that is real, as for Fourier modes. In that case, the
+            exact complex conjugate of every column must also be a column. There may be
+            fewer columns than the size of `x`, if the operator is zero on everything
+            orthogonal to them. For Fourier modes and a real operator, this may also be
+            the inverse of a real FFT, such as `jax.numpy.fft.irfft`, which is up to
+            twice as fast.
+        - `eigenvalues`: a function that takes the operator and returns its eigenvalues,
+            with the structure of the input of `modes`. By default, these are found with
+            one matrix-vector product with the operator, and one with the adjoint of the
+            modes. So pass this if there is a faster way, or if they are known exactly.
+            E.g. for a circulant operator and `jax.numpy.fft.irfft`, this could be
+            `lambda operator: jnp.fft.rfft(lineax.first_column(operator))`.
         - `well_posed`: if `False`, then singular operators are accepted, and the
             pseudoinverse solution is returned. If `True` then passing a singular
             operator will cause an error to be raised instead.
         - `rcond`: the relative cutoff for the pseudoinverse: eigenvalues whose
             magnitude is at most `rcond` times the largest are treated as zero. Defaults
             to a small multiple (currently 2) of `eps * N`, where `eps` is machine
-            epsilon and `N` is the size of the operator. Only used if
-            `well_posed=False`.
+            epsilon and `N` is the size of the operator. This is not small for large
+            operators in single precision (about 0.02 for `N = 100000`), so consider
+            passing a smaller value for those. If `eigenvalues` returns exact zeros,
+            then this may be `0`. Only used if `well_posed=False`.
 
-        Derivatives are not taken through `modes`. This is still correct if they depend
-        on the operator, as derivatives of the solution come from the operator itself.
+        Derivatives are not taken through `modes` or `eigenvalues`. This is still
+        correct if they depend on the operator, as derivatives of the solution come from
+        the operator itself.
         """
         self.modes = filter_stop_gradient(modes)
+        self.eigenvalues = filter_stop_gradient(eigenvalues)
         self.well_posed = well_posed
         self.rcond = rcond
+
+        flat_modes = self._flat_modes()
+        n, k = flat_modes.out_size(), flat_modes.in_size()
+        is_half_spectrum = _is_half_spectrum(flat_modes)
+        if is_half_spectrum and not (k <= n <= 2 * k):
+            raise ValueError(
+                "`Eigenbasis` was given modes with a complex input and a real output, "
+                "but they are not a half spectrum of modes, such as "
+                f"`jax.numpy.fft.irfft`: the output has size {n} and the input {k}."
+            )
+        # Multiplying this by the operator multiplies each mode by its eigenvalue.
+        x = _mv(flat_modes, jnp.ones(k, flat_modes.in_structure().dtype))
+        self._adjoint = conj(flat_modes).T
+        square_norms = _mv(self._adjoint, x).real
+        # Twice as large for a coefficient that stands for a conjugate pair of modes.
+        square_norm = jnp.sum(square_norms) / max(n if is_half_spectrum else k, 1)
+        relative = square_norms / square_norm
+        tol = math.sqrt(jnp.finfo(relative.dtype).eps)
+        multiplicity = jnp.round(relative)
+        max_multiplicity = 2 if is_half_spectrum else 1
+        square_norm = eqx.error_if(
+            square_norm,
+            jnp.any(jnp.abs(relative - multiplicity) > tol)
+            | jnp.any((multiplicity < 1) | (multiplicity > max_multiplicity)),
+            "lineax.Eigenbasis: the modes must be orthogonal, and have the same norm.",
+        )
+        self._sum = x if eigenvalues is None else None
+        self._sum_is_real = jnp.max(jnp.abs(x.imag), initial=0) <= tol * jnp.max(
+            jnp.abs(x.real), initial=0
+        )
+        self._square_norm = square_norm
+        if is_half_spectrum:
+            # There are `n - k` pairs, unless the above raises an error.
+            self._multiplicity = multiplicity
+            self._pairs = jnp.argsort(multiplicity, descending=True)[: n - k]
+        else:
+            self._multiplicity = self._pairs = None
 
     def _decompose(self, operator: AbstractLinearOperator):
         n = operator.in_size()
@@ -291,75 +358,80 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
             )
         packed_structures = pack_structures(operator)
         _, dtype = size_and_dtype(packed_structures)
+        is_complex = jnp.issubdtype(dtype, jnp.complexfloating)
         modes = self._flat_modes()
         k = modes.in_size()
-        if _is_half_spectrum(modes):
-            if jnp.issubdtype(dtype, jnp.complexfloating):
+        is_half_spectrum = _is_half_spectrum(modes)
+        if is_half_spectrum:
+            if is_complex:
                 raise ValueError(
                     "`Eigenbasis` was given modes with a complex input and a real "
                     "output, such as those of `jax.numpy.fft.irfft`. These may only be "
                     "used for a real operator."
                 )
-            return self._decompose_half_spectrum(operator, modes, packed_structures)
-        if k > n or (k < n and self.well_posed):
+        elif k > n or (k < n and self.well_posed):
             raise ValueError(
                 f"`Eigenbasis` was given {k} modes, but the operator has size {n}. "
                 "There may only be fewer if the operator is singular, and "
                 "`well_posed=False`."
             )
-        # The sum of all the modes. Multiplying it by the operator multiplies each mode
-        # by its eigenvalue.
-        x = _mv(modes, jnp.ones(k, dtype))
-        if jnp.iscomplexobj(x) and not jnp.issubdtype(dtype, jnp.complexfloating):
-            tol = math.sqrt(jnp.finfo(dtype).eps)
-            x = eqx.error_if(
-                x.real,
-                jnp.max(jnp.abs(x.imag), initial=0)
-                > tol * jnp.max(jnp.abs(x.real), initial=0),
+        if self.eigenvalues is None:
+            assert self._sum is not None
+            x = self._sum
+            x = x.astype(jnp.result_type(x.dtype, dtype)) if is_complex else x.real
+            y = operator.mv(unravel_solution(x, packed_structures))
+            y = ravel_vector(y, packed_structures)
+            w = _mv(self._adjoint, y) / self._square_norms(y.real.dtype)
+        else:
+            w = self.eigenvalues(operator)
+            if shapes(w) != shapes(self.modes.in_structure()):
+                raise ValueError(
+                    "The function passed as the `eigenvalues` of `Eigenbasis` must "
+                    "return the same structure as the input of its `modes`."
+                )
+            real_dtype = jnp.finfo(dtype).dtype
+            with jax.numpy_dtype_promotion("standard"):
+                complex_dtype = jnp.result_type(real_dtype, jnp.complex64)
+            w = [jnp.asarray(x).reshape(-1) for x in jtu.tree_leaves(w)]
+            any_complex = any(jnp.iscomplexobj(x) for x in w)
+            w = [x.astype(complex_dtype if any_complex else real_dtype) for x in w]
+            w = jnp.concatenate(w)
+        if not is_complex and not is_half_spectrum:
+            w = eqx.error_if(
+                w,
+                jnp.invert(self._sum_is_real),
                 "lineax.Eigenbasis: the operator is real, but the conjugates of its "
                 "modes are not all modes. (They may differ by a phase.)",
             )
-        y = operator.mv(unravel_solution(x, packed_structures))
-        y = ravel_vector(y, packed_structures)
-        return _mv(conj(modes).T, y), None, k
+        if is_half_spectrum:
+            # The conjugates of those that stand for a pair are eigenvalues too.
+            return jnp.concatenate([w, w[self._pairs].conj()]), None, n
+        return w, None, k
 
-    def _decompose_half_spectrum(self, operator, modes, packed_structures):
-        n, k = modes.out_size(), modes.in_size()
-        x = _mv(modes, jnp.ones(k))
-        multiplicity = _mv(conj(modes).T, x).real
-        rounded = jnp.round(multiplicity)
-        tol = math.sqrt(jnp.finfo(x.dtype).eps)
-        invalid = (
-            jnp.any(jnp.abs(multiplicity - rounded) > tol)
-            | jnp.any((rounded != 1) & (rounded != 2))
-            | (jnp.sum(rounded) != n)
-        )
-        x = eqx.error_if(
-            x,
-            invalid if k <= n <= 2 * k else True,
-            "lineax.Eigenbasis: `modes` has a complex input and a real output, but is "
-            "not a half spectrum of orthonormal modes, such as `jax.numpy.fft.irfft` "
-            'with `norm="ortho"`.',
-        )
-        y = operator.mv(unravel_solution(x, packed_structures))
-        y = ravel_vector(y, packed_structures)
-        w = _mv(conj(modes).T, y) / rounded
-        # Those that stand for a pair, for which the conjugate is an eigenvalue too.
-        # There are `n - k` of them, unless the above raises an error.
-        pairs = jnp.argsort(rounded, descending=True)[: max(n - k, 0)]
-        return jnp.concatenate([w, w[pairs].conj()]), rounded, n
+    def _square_norms(self, dtype) -> Array:
+        """The diagonal of `Q^H Q` (or its equivalent for a half spectrum)."""
+        out = self._square_norm.astype(dtype)
+        if self._multiplicity is not None:
+            out = out * self._multiplicity.astype(dtype)
+        return out
 
     def _divide(self, factors, divisor, vector):
+        del factors
         modes = self._flat_modes()
-        if _is_half_spectrum(modes):
-            multiplicity = factors
-            x = _mv(conj(modes).T, vector) / multiplicity
-            return _mv(modes, x / divisor[: len(x)])
-        x = _mv(modes, _mv(conj(modes).T, vector) / divisor)
+        divisor = divisor[: modes.in_size()]
+        x = _mv(self._adjoint, vector)
+        x = _mv(modes, x / (self._square_norms(divisor.real.dtype) * divisor))
         return x if jnp.iscomplexobj(vector) else x.real
 
     def _modes(self, eigenvalues, factors):
-        return self._flat_modes()
+        modes = self._flat_modes()
+        dtype = modes.in_structure().dtype
+        scale = (1 / jnp.sqrt(self._square_norm)).astype(dtype)
+        if isinstance(modes, MatrixLinearOperator):
+            return MatrixLinearOperator(modes.matrix * scale)
+        return FunctionLinearOperator(
+            lambda c: modes.mv(c * scale), modes.in_structure()
+        )
 
     def _flat_modes(self) -> AbstractLinearOperator:
         modes = self.modes
