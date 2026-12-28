@@ -12,58 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools as ft
-import math
-from typing import Any, Literal, TypeAlias
-
 import equinox as eqx
 import equinox.internal as eqxi
 import jax.numpy as jnp
-import jax.tree_util as jtu
-import numpy as np
-from jaxtyping import Array, ArrayLike, PyTree, Real
+from jaxtyping import ArrayLike, Real
 
-from .._misc import cyclic_reverse, resolve_rcond, unit_phase
-from .._operator import AbstractLinearOperator, first_column, is_circulant, rank_range
-from .._solution import RESULTS
-from .base import AbstractDirectLinearSolver
-from .misc import (
-    above_cutoff,
-    check_rank_compat,
-    check_rank_range,
-    flat_basis,
-    pack_structures,
-    PackedStructures,
-    ravel_vector,
-    transpose_packed_structures,
-    unravel_solution,
-)
+from .._operator import AbstractLinearOperator, first_column, is_circulant
+from .eigenbasis import AbstractEigenbasisLinearSolver, size_and_dtype
+from .misc import flat_basis
 
 
-# `(eigenvalues, is_complex, ranks)`. `ranks` is the operator's rank range `(lo, hi)`,
-# as certified in `init` unless the solver is `well_posed`. If it is full rank then
-# `compute` need not mask out (near-)zero eigenvalues. Unlike for `SVD` and `HEVD`,
-# knowing any other rank exactly does not avoid this, as the eigenvalues are not sorted.
-_CirculantState: TypeAlias = tuple[
-    tuple[Array, eqxi.Static[bool], eqxi.Static[tuple[int, int]]], PackedStructures
-]
-
-
-def _multiplicity(num_stored: int, n: int) -> Array:
-    """The number of eigenvalues of an `n x n` real circulant operator that each of the
-    `num_stored` entries of its `rfft` spectrum stands for.
-
-    `rfft` stores the non-redundant half of a conjugate-symmetric spectrum. The DC term
-    (index 0) and, when `n` is even, the Nyquist term (index `n // 2`) are real and
-    unpaired; every other stored eigenvalue pairs with its conjugate.
-    """
-    mult = jnp.full((num_stored,), 2.0).at[0].set(1.0)
-    if n % 2 == 0:
-        mult = mult.at[num_stored - 1].set(1.0)
-    return mult
-
-
-class Circulant(AbstractDirectLinearSolver[_CirculantState]):
+class Circulant(AbstractEigenbasisLinearSolver):
     """Circulant solver for linear systems.
 
     Requires that the operator be circulant. Then $Ax = b$ is solved by dividing by the
@@ -75,11 +34,7 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
     well_posed: bool = False
     rcond: Real[ArrayLike, ""] | None = None
 
-    def init(
-        self, operator: AbstractLinearOperator, options: dict[str, Any]
-    ) -> _CirculantState:
-        check_rank_compat(self, operator)
-        del options
+    def _check_operator(self, operator: AbstractLinearOperator):
         if operator.in_size() != operator.out_size():
             raise ValueError(
                 "`Circulant` may only be used for linear solves with square matrices"
@@ -88,144 +43,68 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
             raise ValueError(
                 "`Circulant` may only be used for linear solves with circulant matrices"
             )
+
+    def _kept_rank(self, operator: AbstractLinearOperator) -> None:
+        return None
+
+    def _decompose(self, operator: AbstractLinearOperator):
+        # The modes are the Fourier modes, or their conjugates if the flag is set.
         column = first_column(operator)
-        is_complex = jnp.iscomplexobj(column)
-        n = operator.in_size()
-        if n == 0:
+        modes = eqxi.Static(False)
+        if len(column) == 0:
             # `jnp.fft` rejects empty arrays.
-            eig_dtype = (
-                column.dtype
-                if is_complex
-                else (jnp.complex128 if column.dtype == jnp.float64 else jnp.complex64)
-            )
-            eigenvalues = column.astype(eig_dtype)
-        elif is_complex:
-            eigenvalues = jnp.fft.fft(column)
-        else:
-            eigenvalues = jnp.fft.rfft(column)
-        ranks = rank_range(operator)
-        if is_complex:
-            eigenvalues = check_rank_range(self, operator, eigenvalues)
-        else:
-            # `rfft` stores only one of each pair of conjugate eigenvalues, so append
-            # the others for the check.
-            num_stored = len(eigenvalues)
-            conjugates = eigenvalues[1 : (n + 1) // 2].conj()
-            eigenvalues = jnp.concatenate([eigenvalues, conjugates])
-            eigenvalues = check_rank_range(self, operator, eigenvalues)
-            eigenvalues = eigenvalues[:num_stored]
-        # If the operator is known to be full rank, every eigenvalue is certified above
-        # the cutoff by the check above. (Note that this means an ill-conditioned
-        # operator tagged as full rank raises an error, rather than being silently
-        # masked as an untagged one would be.)
-        static = eqxi.Static(is_complex), eqxi.Static(ranks)
-        return (eigenvalues, *static), pack_structures(operator)
+            return column, modes
+        if jnp.iscomplexobj(column):
+            return jnp.fft.fft(column), modes
+        # The other eigenvalues are the conjugates of these.
+        half = jnp.fft.rfft(column)
+        rest = jnp.flip(half[1 : (len(column) + 1) // 2]).conj()
+        return jnp.concatenate([half, rest]), modes
 
-    def compute(
-        self,
-        state: _CirculantState,
-        vector: PyTree[Array],
-        options: dict[str, Any],
-    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
-        (eigenvalues, is_complex, ranks), packed_structures = state
-        del state, options
-        vector = ravel_vector(vector, packed_structures)
-        if is_complex.value:
-            fft_fn = jnp.fft.fft
-            ifft_fn = jnp.fft.ifft
-        else:
-            fft_fn = jnp.fft.rfft
-            ifft_fn = ft.partial(jnp.fft.irfft, n=len(vector))
-        vector_fft = fft_fn(vector)
+    def _conj_modes(self, modes):
+        return eqxi.Static(not modes.value)
 
-        size = len(vector)
-        if not (self.well_posed or ranks.value[0] == size):
-            rcond = resolve_rcond(self.rcond, size, size, eigenvalues.dtype)
-            abs_eig = jnp.abs(eigenvalues)
-            mask = above_cutoff(abs_eig, rcond * jnp.max(abs_eig))
-            eigenvalues = jnp.where(mask, eigenvalues, jnp.inf)  # pyright: ignore
-
-        solution = ifft_fn(vector_fft / eigenvalues)
-        solution = unravel_solution(solution, packed_structures)
-        return solution, RESULTS.successful, {}
-
-    def transpose(self, state: _CirculantState, options: dict[str, Any]):
-        del options
-        (eigenvalues, is_complex, ranks), packed_structures = state
-        transposed_packed_structures = transpose_packed_structures(packed_structures)
-        # Transposing reverses the column, `c[(-k) % n]`, and reversal negates the
-        # frequency index: `λ_k -> λ_{-k}`. `rfft` keeps only half the spectrum, on
-        # which that reindexing acts as conjugation.
-        if is_complex.value:
-            transpose_freq = cyclic_reverse(eigenvalues)
+    def _divide(self, modes, divisor, vector):
+        n = len(vector)
+        if n == 0:
+            return vector
+        if modes.value:
+            divisor, vector = divisor.conj(), vector.conj()
+        if jnp.iscomplexobj(vector):
+            solution = jnp.fft.ifft(jnp.fft.fft(vector) / divisor)
         else:
-            transpose_freq = jnp.conjugate(eigenvalues)
-        transpose_state = (
-            (transpose_freq, is_complex, ranks),
-            transposed_packed_structures,
-        )
-        transpose_options = {}
-        return transpose_state, transpose_options
+            # The operator is real too, so half of the eigenvalues are redundant.
+            solution = jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
+        return solution.conj() if modes.value else solution
 
-    def conj(self, state: _CirculantState, options: dict[str, Any]):
-        del options
-        (eigenvalues, is_complex, ranks), packed_structures = state
-        # Conjugating the column conjugates the eigenvalues and, as in `transpose`,
-        # negates the frequency index. A real column is its own conjugate.
-        if is_complex.value:
-            conj_eig = cyclic_reverse(jnp.conjugate(eigenvalues))
-            conj_state = ((conj_eig, is_complex, ranks), packed_structures)
-        else:
-            conj_state = state
-        conj_options = {}
-        return conj_state, conj_options
+    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
+        n, dtype = size_and_dtype(packed_structures)
 
-    def slogdet(
-        self, state: _CirculantState, options: dict[str, Any]
-    ) -> tuple[Array, Array]:
-        del options
-        (eigenvalues, is_complex, ranks), packed_structures = state
-        # A circulant matrix is diagonalised by the DFT, so its determinant is the
-        # product of its eigenvalues (the FFT of the first column).
-        leaves, treedef = packed_structures.value
-        out_structure, _ = jtu.tree_unflatten(treedef, leaves)
-        n = sum(math.prod(x.shape) for x in jtu.tree_leaves(out_structure))
-        abs_eig = jnp.abs(eigenvalues)
-        # Certified nonsingular, either by the solver or by a full-rank tag: no masking,
-        # and an exactly-zero eigenvalue gives a zero sign.
-        exact = self.assume_full_rank() or ranks.value[0] == n
-        if exact:
-            mask = jnp.ones(abs_eig.shape, dtype=bool)
-        else:
-            # Match `compute`: drop (near-)zero eigenvalues to return the
-            # pseudodeterminant. Magnitudes are conjugate-symmetric, so each pair is
-            # masked together and the completion below stays consistent.
-            rcond = resolve_rcond(self.rcond, n, n, eigenvalues.dtype)
-            threshold = jnp.array(rcond, dtype=abs_eig.dtype) * jnp.max(abs_eig)
-            mask = above_cutoff(abs_eig, threshold)
-        log_abs = jnp.where(mask, jnp.log(jnp.where(mask, abs_eig, 1.0)), 0.0)
-        if is_complex.value:
-            # `fft` stores all `n` eigenvalues, each with multiplicity one.
-            if exact:
-                sign = jnp.prod(unit_phase(eigenvalues))
-            else:
-                safe_abs = jnp.where(mask, abs_eig, 1.0).astype(eigenvalues.dtype)
-                sign = jnp.prod(jnp.where(mask, eigenvalues / safe_abs, 1.0))
-            lad = jnp.sum(log_abs)
-        else:
-            # Each paired eigenvalue contributes `|lambda|**2` (real, positive) to the
-            # determinant (see `_multiplicity`), so paired terms count double in `lad`
-            # and never affect sign unless an interior eigenvalue is zero (and
-            # unmasked).
-            m = eigenvalues.shape[0]
-            lad = jnp.sum(_multiplicity(m, n) * log_abs)
-            real_sign = jnp.sign(eigenvalues.real)
-            sign = jnp.where(mask[0], real_sign[0], 1.0)
-            if n % 2 == 0:
-                sign = sign * jnp.where(mask[m - 1], real_sign[m - 1], 1.0)
-            if exact:
-                sign = jnp.where(jnp.any(abs_eig == 0), jnp.zeros_like(sign), sign)
-        return sign, lad
+        def synthesis(c):
+            if not jnp.issubdtype(dtype, jnp.complexfloating):
+                # For a real basis, use the Hartley modes `cos(2πjk/n) + sin(2πjk/n)`.
+                # Modes `k` and `n - k` span the same plane as the corresponding
+                # conjugate pair of Fourier modes, whose eigenvalues have equal
+                # magnitude, and so are masked together.
+                c_hat = jnp.fft.fft(c, norm="ortho")
+                return c_hat.real - c_hat.imag
+            transform = jnp.fft.fft if modes.value else jnp.fft.ifft
+            return transform(c, norm="ortho")
+
+        if space == "row":
+            return flat_basis(synthesis, n, dtype, packed_structures, nonzero)
+
+        # At least `lo` modes are not in the null space, so leave out those with the
+        # largest eigenvalues.
+        lo, _ = ranks
+        indices = jnp.argsort(magnitudes)[: n - lo]
+
+        def null_synthesis(c):
+            c = jnp.zeros(n, c.dtype).at[indices].set(c, unique_indices=True)
+            return synthesis(c)
+
+        mask = jnp.invert(nonzero[indices])
+        return flat_basis(null_synthesis, n - lo, dtype, packed_structures, mask)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # This takes an FFT of the first column and its tangent, and no solves.
@@ -235,58 +114,6 @@ class Circulant(AbstractDirectLinearSolver[_CirculantState]):
             (operator,),
             (t_operator,),
         )
-
-    def basis(
-        self,
-        state: _CirculantState,
-        options: dict[str, Any],
-        space: Literal["row", "null"],
-    ) -> AbstractLinearOperator | None:
-        del options
-        (eigenvalues, is_complex, ranks), packed_structures = state
-        leaves, treedef = packed_structures.value
-        _, in_structure = jtu.tree_unflatten(treedef, leaves)
-        n = sum(math.prod(x.shape) for x in jtu.tree_leaves(in_structure))
-        if self.well_posed or ranks.value[0] == n:
-            return None  # Never needed: the columns are independent.
-        # The subspaces are spanned by the Fourier modes whose eigenvalues lie on the
-        # right side of the same cutoff as `compute`.
-        abs_eig = jnp.abs(eigenvalues)
-        cutoff = resolve_rcond(self.rcond, n, n, eigenvalues.dtype) * jnp.max(abs_eig)
-        if is_complex.value:
-            dtype = eigenvalues.dtype
-
-            def modes(c):
-                return jnp.fft.ifft(c, norm="ortho")
-
-        else:
-            # For a real basis, use the Hartley modes `cos(2πjk/n) + sin(2πjk/n)`. Modes
-            # `k` and `n - k` span the same plane as the corresponding conjugate pair of
-            # Fourier modes, whose eigenvalues have equal magnitude, and so are masked
-            # together. `rfft` only stores the first of each pair.
-            dtype = jnp.finfo(eigenvalues.dtype).dtype
-            k = np.arange(n)
-            abs_eig = abs_eig[np.minimum(k, n - k)]
-
-            def modes(c):
-                c_hat = jnp.fft.fft(c, norm="ortho")
-                return c_hat.real - c_hat.imag
-
-        if space == "row":
-            # Not narrowed by a declared upper bound on the rank, as `init` does not
-            # check it.
-            return flat_basis(modes, n, dtype, packed_structures, abs_eig > cutoff)
-
-        # At least `min_rank` modes are not in the null space, so leave out those with
-        # the largest eigenvalues.
-        size = n - ranks.value[0]
-        indices = jnp.argsort(abs_eig)[:size]
-
-        def null_modes(c):
-            return modes(jnp.zeros(n, c.dtype).at[indices].set(c, unique_indices=True))
-
-        mask = abs_eig[indices] <= cutoff
-        return flat_basis(null_modes, size, dtype, packed_structures, mask)
 
     def assume_full_rank(self):
         return self.well_posed

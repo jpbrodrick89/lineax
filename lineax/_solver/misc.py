@@ -42,9 +42,7 @@ from .ormqr import ormqr
 
 if TYPE_CHECKING:
     from .base import AbstractLinearSolver
-    from .circulant import Circulant
-    from .diagonal import Diagonal
-    from .hevd import AbstractHEVD
+    from .eigenbasis import AbstractEigenbasisLinearSolver
     from .svd import AbstractSVD
 
 
@@ -179,7 +177,7 @@ def above_cutoff(magnitudes: Array, cutoff: Array) -> Array:
 
 
 def check_rank_range(
-    solver: "AbstractHEVD | AbstractSVD | Circulant | Diagonal",
+    solver: "AbstractEigenbasisLinearSolver | AbstractSVD",
     operator: AbstractLinearOperator,
     values: Array,
     kept_rank: int | None = None,

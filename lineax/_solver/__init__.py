@@ -18,9 +18,11 @@ from .cg import CG as CG, NormalCG as NormalCG
 from .cholesky import Cholesky as Cholesky
 from .circulant import Circulant as Circulant
 from .diagonal import Diagonal as Diagonal
+from .eigenbasis import (
+    AbstractEigenbasisLinearSolver as AbstractEigenbasisLinearSolver,
+)
 from .gmres import GMRES as GMRES
 from .hevd import (
-    AbstractHEVD as AbstractHEVD,
     HEVD as HEVD,
     RandomisedHEVD as RandomisedHEVD,
 )

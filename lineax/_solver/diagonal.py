@@ -12,49 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Literal, TypeAlias
-
-import equinox.internal as eqxi
-import jax
 import jax.numpy as jnp
-import jax.tree_util as jtu
-from jaxtyping import Array, ArrayLike, PyTree, Real
+from jaxtyping import ArrayLike, Real
 
-from .._misc import resolve_rcond, unit_phase
 from .._operator import (
     AbstractLinearOperator,
     diagonal,
     has_unit_diagonal,
     is_diagonal,
-    rank_range,
     TaggedLinearOperator,
 )
-from .._solution import RESULTS
 from .._tags import diagonal_tag
-from .base import AbstractDirectLinearSolver
-from .misc import (
-    above_cutoff,
-    check_rank_compat,
-    check_rank_range,
-    flat_basis,
-    pack_structures,
-    PackedStructures,
-    ravel_vector,
-    transpose_packed_structures,
-    unravel_solution,
-)
+from .eigenbasis import AbstractEigenbasisLinearSolver, size_and_dtype
+from .misc import flat_basis
 
 
-# The static pair is the operator's rank range `(lo, hi)`, as certified in `init` unless
-# the solver is `well_posed`. If it is full rank then `compute` need not mask out
-# (near-)zero diagonal entries. Unlike for `SVD` and `HEVD`, knowing any other rank
-# exactly does not avoid this, as the entries are not sorted.
-_DiagonalState: TypeAlias = tuple[
-    Array | None, eqxi.Static[tuple[int, int]], PackedStructures
-]
-
-
-class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
+class Diagonal(AbstractEigenbasisLinearSolver):
     """Diagonal solver for linear systems.
 
     Requires that the operator be diagonal. Then $Ax = b$, with $A = diag[a]$, is
@@ -66,11 +39,7 @@ class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
     well_posed: bool = False
     rcond: Real[ArrayLike, ""] | None = None
 
-    def init(
-        self, operator: AbstractLinearOperator, options: dict[str, Any]
-    ) -> _DiagonalState:
-        check_rank_compat(self, operator)
-        del options
+    def _check_operator(self, operator: AbstractLinearOperator):
         if operator.in_size() != operator.out_size():
             raise ValueError(
                 "`Diagonal` may only be used for linear solves with square matrices"
@@ -79,83 +48,29 @@ class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
             raise ValueError(
                 "`Diagonal` may only be used for linear solves with diagonal matrices"
             )
-        packed_structures = pack_structures(operator)
-        ranks = rank_range(operator)
-        if has_unit_diagonal(operator):
-            return None, eqxi.Static(ranks), packed_structures
+
+    def _kept_rank(self, operator: AbstractLinearOperator) -> None:
+        return None
+
+    def _decompose(self, operator: AbstractLinearOperator):
+        # The modes are the coordinate vectors.
         diag = diagonal(operator)
-        diag = check_rank_range(self, operator, diag)
-        # If the operator is known to be full rank, every entry is certified above the
-        # cutoff by the check above. (Note that this means an ill-conditioned operator
-        # tagged as full rank raises an error, rather than being silently masked as an
-        # untagged one would be.)
-        return diag, eqxi.Static(ranks), packed_structures
+        return (jnp.ones_like(diag) if has_unit_diagonal(operator) else diag), None
 
-    def compute(
-        self, state: _DiagonalState, vector: PyTree[Array], options: dict[str, Any]
-    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
-        diag, ranks, packed_structures = state
-        del state, options
-        unit_diagonal = diag is None
-        vector = ravel_vector(vector, packed_structures)
-        if unit_diagonal:
-            solution = vector
-        else:
-            (size,) = diag.shape
-            if not (self.well_posed or ranks.value[0] == size):
-                if size > 0:
-                    rcond = resolve_rcond(self.rcond, size, size, diag.dtype)
-                    abs_diag = jnp.abs(diag)
-                    mask = above_cutoff(abs_diag, rcond * jnp.max(abs_diag))
-                    diag = jnp.where(mask, diag, jnp.inf)  # pyright: ignore
-            solution = vector / diag
-        solution = unravel_solution(solution, packed_structures)
-        return solution, RESULTS.successful, {}
+    def _conj_modes(self, modes):
+        return modes
 
-    def transpose(self, state: _DiagonalState, options: dict[str, Any]):
-        del options
-        diag, ranks, packed_structures = state
-        transposed_packed_structures = transpose_packed_structures(packed_structures)
-        transpose_state = diag, ranks, transposed_packed_structures
-        transpose_options = {}
-        return transpose_state, transpose_options
+    def _divide(self, modes, divisor, vector):
+        return vector / divisor
 
-    def conj(self, state: _DiagonalState, options: dict[str, Any]):
-        del options
-        diag, ranks, packed_structures = state
-        if diag is None:
-            conj_diag = None
-        else:
-            conj_diag = diag.conj()
-        conj_options = {}
-        conj_state = conj_diag, ranks, packed_structures
-        return conj_state, conj_options
-
-    def slogdet(
-        self, state: _DiagonalState, options: dict[str, Any]
-    ) -> tuple[Array, Array]:
-        del options
-        diag, ranks, packed_structures = state
-        if diag is None:
-            # A unit diagonal has determinant one. `sign` takes the operator's dtype,
-            # so a complex operator yields a complex `sign`, matching the other paths.
-            leaves, treedef = packed_structures.value
-            out_structure, _ = jtu.tree_unflatten(treedef, leaves)
-            with jax.numpy_dtype_promotion("standard"):
-                dtype = jnp.result_type(*jtu.tree_leaves(out_structure))
-            return jnp.ones((), dtype), jnp.zeros((), jnp.finfo(dtype).dtype)
-        (size,) = diag.shape
-        if not (self.well_posed or ranks.value[0] == size):
-            rcond = resolve_rcond(self.rcond, size, size, diag.dtype)
-            abs_diag = jnp.abs(diag)
-            mask = above_cutoff(abs_diag, rcond * jnp.max(abs_diag))
-            safe_diag = jnp.where(mask, diag, 1.0)
-            sign = jnp.prod(unit_phase(safe_diag))
-            lad = jnp.sum(jnp.where(mask, jnp.log(abs_diag), 0.0))
-        else:
-            sign = jnp.prod(unit_phase(diag))
-            lad = jnp.sum(jnp.log(jnp.abs(diag)))
-        return sign, lad
+    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
+        # A declared rank could be used to leave some of the modes out, but then the
+        # basis would not be diagonal, and that structure is worth more.
+        mask = nonzero if space == "row" else jnp.invert(nonzero)
+        (size,) = mask.shape
+        _, dtype = size_and_dtype(packed_structures)
+        basis = flat_basis(lambda c: c, size, dtype, packed_structures, mask)
+        return TaggedLinearOperator(basis, diagonal_tag)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # The default rule is a single solve and an elementwise product: cheaper than
@@ -163,28 +78,6 @@ class Diagonal(AbstractDirectLinearSolver[_DiagonalState]):
         # out, for which the derivative of `slogdet` would be `nan`.
         del operator, t_operator, state, options
         return None
-
-    def basis(
-        self,
-        state: _DiagonalState,
-        options: dict[str, Any],
-        space: Literal["row", "null"],
-    ) -> AbstractLinearOperator | None:
-        del options
-        diag, full_rank, packed_structures = state
-        if diag is None or self.well_posed or full_rank.value:
-            return None  # Never needed: the columns are independent.
-        # The coordinate vectors, masked to those on the right side of the same cutoff
-        # as `compute`. A declared rank could be used to leave some of them out, but
-        # then the basis would not be diagonal, and that structure is worth more.
-        (size,) = diag.shape
-        rcond = resolve_rcond(self.rcond, size, size, diag.dtype)
-        abs_diag = jnp.abs(diag)
-        mask = abs_diag > rcond * jnp.max(abs_diag)
-        if space == "null":
-            mask = jnp.invert(mask)
-        basis = flat_basis(lambda c: c, size, diag.dtype, packed_structures, mask)
-        return TaggedLinearOperator(basis, diagonal_tag)
 
     def assume_full_rank(self):
         return self.well_posed

@@ -52,7 +52,7 @@ from ._operator import (
 )
 from ._solution import RESULTS, Solution
 from ._solver import (
-    AbstractHEVD,
+    AbstractEigenbasisLinearSolver,
     AutoLinearSolver,
     Cholesky,
     LSMR,
@@ -819,9 +819,9 @@ def invert(
         # The pseudoinverse of a lower-rank approximation of `operator` need not share
         # the properties of `operator`, e.g. its rank, or being triangular. It has at
         # most the rank of the approximation, and at least the declared lower bound,
-        # or that rank if it is smaller (as `init` checks). With an `AbstractHEVD` it is
-        # still Hermitian, and semidefinite if `operator` is.
-        if isinstance(solver, AbstractHEVD):
+        # or that rank if it is smaller (as `init` checks). With an eigenbasis solver it
+        # is still Hermitian and semidefinite if `operator` is.
+        if isinstance(solver, AbstractEigenbasisLinearSolver):
             tags = tags & {
                 hermitian_tag,
                 semidefinite_tag,

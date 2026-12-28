@@ -13,10 +13,8 @@
 # limitations under the License.
 
 import abc
-from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
-import equinox.internal as eqxi
 import jax.lax as lax
 import jax.numpy as jnp
 from jaxtyping import Array, ArrayLike, PRNGKeyArray, PyTree, Real
@@ -34,36 +32,12 @@ from .._operator import (
     max_rank,
     min_rank,
 )
-from .._solution import RESULTS
-from .base import AbstractDirectLinearSolver
+from .eigenbasis import AbstractEigenbasisLinearSolver, EigenbasisState
 from .misc import (
-    above_cutoff,
-    check_rank_range,
-    pack_structures,
-    PackedStructures,
     ravel_columns,
-    ravel_vector,
     spectral_basis,
-    unravel_solution,
 )
 from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
-
-
-# The static pair is the operator's rank range `(lo, hi)`, as certified in `init`.
-# With a smaller `target_rank`, `hi` is that instead, and `lo` is 0 if it was larger.
-# `compute` uses only the leading `hi` eigenpairs (when `hi` is less than the number of
-# eigenpairs, `init` orders them by descending magnitude so that these are a leading
-# slice), and when `lo == hi` every one of those is known to lie above the rcond cutoff,
-# so it skips masking. The trailing eigenpairs are kept, for the null space.
-_HEVDState: TypeAlias = tuple[
-    tuple[Array, Array], eqxi.Static[tuple[int, int]], PackedStructures
-]
-
-
-def _retained(state: _HEVDState) -> tuple[Array, Array]:
-    (w, v), ranks, _ = state
-    _, hi = ranks.value
-    return w[:hi], v[:, :hi]
 
 
 def _check_semidefinite(
@@ -119,9 +93,10 @@ def _check_semidefinite(
     return w
 
 
-class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
+class AbstractHEVD(AbstractEigenbasisLinearSolver):
     """Abstract base class for solvers that use the eigenvalue decomposition of a
-    Hermitian operator. These differ only in how they compute it.
+    Hermitian operator. These differ only in how they compute it. The modes are the
+    columns of a matrix.
     """
 
     rcond: Real[ArrayLike, ""] | None = None
@@ -133,26 +108,21 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         of them than the size of the operator.
         """
 
-    @abc.abstractmethod
-    def _kept_rank(self, operator: AbstractLinearOperator) -> int:
-        """Returns how many eigenpairs `compute` uses: at most the declared upper bound
-        on the rank of `operator`.
-        """
-
-    def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
-        del options
+    def _check_operator(self, operator: AbstractLinearOperator):
         if not is_hermitian(operator):
             raise ValueError(
                 f"`{type(self).__name__}` may only be used for linear solves with "
                 "Hermitian matrices."
             )
-        # Ascending (signed) order. A sketch may hold fewer than `m` eigenpairs.
+
+    def _decompose(self, operator: AbstractLinearOperator):
         w, v = self._eigh(operator)
         r = self._kept_rank(operator)
-        w = check_rank_range(self, operator, w, r)
-        if r < len(w):
-            # `compute` uses only the first `r`, so put the largest first, as cheaply as
-            # the tags (checked below) allow.
+        assert r is not None
+        if r < len(w) or 0 < min_rank(operator) < len(w):
+            # `compute` uses only the first `r`, and `basis` assumes that the first
+            # `min_rank` are not in the null space. So put the largest first, as cheaply
+            # as the tags (checked below) allow.
             if is_positive_semidefinite(operator):
                 w, v = w[::-1], v[:, ::-1]
             elif is_negative_semidefinite(operator):
@@ -165,111 +135,22 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             else:
                 order = jnp.argsort(jnp.abs(w))[::-1]
                 w, v = w[order], v[:, order]
-        w = _check_semidefinite(self, operator, w, r)
-        ranks = min(min_rank(operator), r), r
-        packed_structures = pack_structures(operator)
-        return (w, v), eqxi.Static(ranks), packed_structures
+        return _check_semidefinite(self, operator, w, r), v
 
-    def compute(
-        self,
-        state: _HEVDState,
-        vector: PyTree[Array],
-        options: dict[str, Any],
-    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
-        del options
-        _, ranks, packed_structures = state
-        w, v = _retained(state)
-        vector = ravel_vector(vector, packed_structures)
-        lo, hi = ranks.value
-        if lo == hi:
-            # Every retained eigenvalue was certified above the cutoff in `init`.
-            rank = jnp.array(hi, dtype=int)
-            w_inv = (jnp.array(1.0) / w).astype(v.dtype)
-        else:
-            m = v.shape[0]
-            rcond = resolve_rcond(self.rcond, m, m, w.dtype)
-            rcond = jnp.array(rcond, dtype=w.dtype)
-            abs_w = jnp.abs(w)
-            if w.size > 0:
-                # Eigenvalues are signed and not magnitude-sorted; scale by max |w|.
-                rcond = rcond * jnp.max(abs_w)
-            mask = above_cutoff(abs_w, rcond)
-            rank = mask.sum()
-            safe_w = jnp.where(mask, w, 1)
-            w_inv = jnp.where(mask, jnp.array(1.0) / safe_w, 0).astype(v.dtype)
-        vHb = jnp.matmul(v.conj().T, vector, precision=lax.Precision.HIGHEST)
-        solution = jnp.matmul(v, w_inv * vHb, precision=lax.Precision.HIGHEST)
-        solution = unravel_solution(solution, packed_structures)
-        return solution, RESULTS.successful, {"rank": rank}
+    def _conj_modes(self, modes):
+        return modes.conj()
 
-    def transpose(self, state: _HEVDState, options: dict[str, Any]):
-        del options
-        (w, v), ranks, packed_structures = state
-        # `A` is Hermitian, so `A^T = conj(A)` (with `w` real). The structure is
-        # square symmetric, so the packed structures are unchanged.
-        transpose_state = (w, v.conj()), ranks, packed_structures
-        transpose_options = {}
-        return transpose_state, transpose_options
+    def _divide(self, modes, divisor, vector):
+        v = modes[:, : len(divisor)]
+        coefficients = jnp.matmul(v.conj().T, vector, precision=lax.Precision.HIGHEST)
+        return jnp.matmul(v, coefficients / divisor, precision=lax.Precision.HIGHEST)
 
-    def conj(self, state: _HEVDState, options: dict[str, Any]):
-        del options
-        (w, v), ranks, packed_structures = state
-        # `A` is Hermitian, so `conj(A) = conj(V) diag(w) conj(V)^H` (with `w` real).
-        conj_state = (w, v.conj()), ranks, packed_structures
-        conj_options = {}
-        return conj_state, conj_options
-
-    def slogdet(
-        self, state: _HEVDState, options: dict[str, Any]
-    ) -> tuple[Array, Array]:
-        del options
-        w, v = _retained(state)
-        m = v.shape[0]
-        rcond = resolve_rcond(self.rcond, m, m, w.dtype)
-        abs_w = jnp.abs(w)
-        if w.size > 0:
-            threshold = jnp.array(rcond, dtype=w.dtype) * jnp.max(abs_w)
-        else:
-            threshold = jnp.array(rcond, dtype=w.dtype)
-        mask = above_cutoff(abs_w, threshold)
-        safe_w = jnp.where(mask, w, 1.0)
-        # Eigenvalues are real, so `sign` is +/-1; take the eigenvectors' dtype so a
-        # complex (Hermitian) operator yields a complex `sign`, matching
-        # `numpy.linalg.slogdet` (and the complex `sign` returned by the other solvers).
-        sign = jnp.prod(jnp.sign(safe_w)).astype(v.dtype)
-        lad = jnp.sum(jnp.where(mask, jnp.log(abs_w), 0.0))
-        return sign, lad
+    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
+        return spectral_basis(modes, nonzero, ranks, space, packed_structures)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         del operator, t_operator, state, options
         return None
-
-    def basis(
-        self,
-        state: _HEVDState,
-        options: dict[str, Any],
-        space: Literal["row", "null"],
-    ) -> AbstractLinearOperator | None:
-        del options
-        (w, v), ranks, packed_structures = state
-        n, k = v.shape
-        lo, hi = ranks.value
-        # The same cutoff as `compute`. (There may be no eigenvalues.)
-        abs_w = jnp.abs(w)
-        rcond = resolve_rcond(self.rcond, n, n, w.dtype)
-        kept = abs_w > rcond * jnp.max(abs_w, initial=0)
-        if space == "null" and hi == k and 0 < lo < k:
-            # `init` has not ordered the eigenpairs. Put the largest first, as at least
-            # `lo` of them are not in the null space.
-            order = jnp.argsort(abs_w)[::-1]
-            v, kept = v[:, order], kept[order]
-        return spectral_basis(
-            v,
-            kept,
-            ranks.value,
-            space=space,
-            packed_structures=packed_structures,
-        )
 
     def assume_full_rank(self):
         return False
@@ -313,7 +194,7 @@ HEVD.__init__.__doc__ = """**Arguments**:
 """
 
 
-class RandomisedHEVD(AbstractSketchingSolver[_HEVDState], AbstractHEVD):
+class RandomisedHEVD(AbstractSketchingSolver[EigenbasisState], AbstractHEVD):
     """Randomised eigendecomposition solver for low-rank Hermitian linear systems.
 
     This sketches the operator (see [`lineax.AbstractSketchingSolver`][]), and computes
