@@ -19,12 +19,10 @@ from .._operator import (
     AbstractLinearOperator,
     diagonal,
     has_unit_diagonal,
+    IdentityLinearOperator,
     is_diagonal,
-    TaggedLinearOperator,
 )
-from .._tags import diagonal_tag
-from .eigenbasis import AbstractEigenbasisLinearSolver, size_and_dtype
-from .misc import flat_basis
+from .eigenbasis import AbstractEigenbasisLinearSolver
 
 
 class Diagonal(AbstractEigenbasisLinearSolver):
@@ -57,14 +55,8 @@ class Diagonal(AbstractEigenbasisLinearSolver):
     def _divide(self, modes, divisor, vector):
         return vector / divisor
 
-    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
-        # A declared rank could be used to leave some of the modes out, but then the
-        # basis would not be diagonal, and that structure is worth more.
-        mask = nonzero if space == "row" else jnp.invert(nonzero)
-        (size,) = mask.shape
-        _, dtype = size_and_dtype(packed_structures)
-        basis = flat_basis(lambda c: c, size, dtype, packed_structures, mask)
-        return TaggedLinearOperator(basis, diagonal_tag)
+    def _as_operator(self, modes, structure):
+        return IdentityLinearOperator(structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # The default rule is a single solve and an elementwise product: cheaper than

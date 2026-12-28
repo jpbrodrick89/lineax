@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools as ft
+
 import equinox as eqx
 import jax.numpy as jnp
 from jaxtyping import ArrayLike, Real
 
-from .._operator import AbstractLinearOperator, first_column, is_circulant
-from .eigenbasis import AbstractEigenbasisLinearSolver, size_and_dtype
-from .misc import flat_basis
+from .._operator import (
+    AbstractLinearOperator,
+    first_column,
+    FunctionLinearOperator,
+    is_circulant,
+)
+from .eigenbasis import AbstractEigenbasisLinearSolver, real_modes
 
 
 class Circulant(AbstractEigenbasisLinearSolver):
@@ -66,33 +72,11 @@ class Circulant(AbstractEigenbasisLinearSolver):
         # The operator is real too, so half of the eigenvalues are redundant.
         return jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
 
-    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
-        n, dtype = size_and_dtype(packed_structures)
-
-        def synthesis(c):
-            if not jnp.issubdtype(dtype, jnp.complexfloating):
-                # For a real basis, use the Hartley modes `cos(2πjk/n) + sin(2πjk/n)`.
-                # Modes `k` and `n - k` span the same plane as the corresponding
-                # conjugate pair of Fourier modes, whose eigenvalues have equal
-                # magnitude, and so are masked together.
-                c_hat = jnp.fft.fft(c, norm="ortho")
-                return c_hat.real - c_hat.imag
-            return jnp.fft.ifft(c, norm="ortho")
-
-        if space == "row":
-            return flat_basis(synthesis, n, dtype, packed_structures, nonzero)
-
-        # At least `lo` modes are not in the null space, so leave out those with the
-        # largest eigenvalues.
-        lo, _ = ranks
-        indices = jnp.argsort(magnitudes)[: n - lo]
-
-        def null_synthesis(c):
-            c = jnp.zeros(n, c.dtype).at[indices].set(c, unique_indices=True)
-            return synthesis(c)
-
-        mask = jnp.invert(nonzero[indices])
-        return flat_basis(null_synthesis, n - lo, dtype, packed_structures, mask)
+    def _as_operator(self, modes, structure):
+        synthesis = ft.partial(jnp.fft.ifft, norm="ortho")
+        if not jnp.issubdtype(structure.dtype, jnp.complexfloating):
+            synthesis = real_modes(synthesis)
+        return FunctionLinearOperator(synthesis, structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # This takes an FFT of the first column and its tangent, and no solves.

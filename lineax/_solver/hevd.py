@@ -29,13 +29,12 @@ from .._operator import (
     is_semidefinite,
     linearise,
     matmat,
+    MatrixLinearOperator,
     max_rank,
-    min_rank,
 )
 from .eigenbasis import AbstractEigenbasisLinearSolver, EigenbasisState
 from .misc import (
     ravel_columns,
-    spectral_basis,
 )
 from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
 
@@ -122,10 +121,9 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
             )
         w, v = self._eigh(operator)
         r = self._kept_rank(operator)
-        if r < len(w) or 0 < min_rank(operator) < len(w):
-            # `compute` uses only the first `r`, and `basis` assumes that the first
-            # `min_rank` are not in the null space. So put the largest first, as cheaply
-            # as the tags (checked below) allow.
+        if r < len(w):
+            # `compute` uses only the first `r`, so put the largest first, as cheaply as
+            # the tags (checked below) allow.
             if is_positive_semidefinite(operator):
                 w, v = w[::-1], v[:, ::-1]
             elif is_negative_semidefinite(operator):
@@ -145,8 +143,8 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
         coefficients = jnp.matmul(v.conj().T, vector, precision=lax.Precision.HIGHEST)
         return jnp.matmul(v, coefficients / divisor, precision=lax.Precision.HIGHEST)
 
-    def _span(self, modes, magnitudes, nonzero, ranks, space, packed_structures):
-        return spectral_basis(modes, nonzero, ranks, space, packed_structures)
+    def _as_operator(self, modes, structure):
+        return MatrixLinearOperator(modes)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         del operator, t_operator, state, options

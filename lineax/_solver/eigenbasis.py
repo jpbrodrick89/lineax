@@ -14,6 +14,7 @@
 
 import abc
 import math
+from collections.abc import Callable
 from typing import Any, Literal
 
 import equinox as eqx
@@ -23,16 +24,26 @@ import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
 
 from .._misc import resolve_rcond, unit_phase
-from .._operator import AbstractLinearOperator, conj, min_rank
+from .._operator import (
+    AbstractLinearOperator,
+    conj,
+    is_diagonal,
+    MatrixLinearOperator,
+    min_rank,
+    TaggedLinearOperator,
+)
 from .._solution import RESULTS
+from .._tags import diagonal_tag
 from .base import AbstractDirectLinearSolver
 from .misc import (
     above_cutoff,
     check_rank_compat,
     check_rank_range,
+    flat_basis,
     pack_structures,
     PackedStructures,
     ravel_vector,
+    spectral_basis,
     transpose_packed_structures,
     unravel_solution,
 )
@@ -86,18 +97,16 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         """
 
     @abc.abstractmethod
-    def _span(
-        self,
-        modes: PyTree[Any],
-        magnitudes: Shaped[Array, " k"],
-        nonzero: Bool[Array, " k"],
-        ranks: tuple[int, int],
-        space: Literal["row", "null"],
-        packed_structures: PackedStructures,
+    def _as_operator(
+        self, modes: PyTree[Any], structure: jax.ShapeDtypeStruct
     ) -> AbstractLinearOperator:
-        """Returns the basis for `basis`. The row space is spanned by the modes that are
-        `nonzero`, of which there are between `ranks[0]` and `ranks[1]`. `magnitudes`
-        are those of the eigenvalues.
+        """Returns the modes as a linear operator, with one column for each eigenvalue.
+        This is only used for `basis`.
+
+        Its output should have the given structure: a flat array with the dtype of the
+        operator. So if that is real, then the columns must be real too. They need not
+        be eigenvectors then, but those with nonzero eigenvalues must still span the row
+        space. See `real_modes`.
         """
 
     def init(
@@ -191,19 +200,93 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         n, dtype = size_and_dtype(state.packed_structures)
         if state.lo == n:
             return None  # Never needed: the columns are independent.
-        num_unused = len(state.eigenvalues) - state.used
-        nonzero = jnp.pad(self._nonzero(state), (0, num_unused))
-        basis = self._span(
-            state.modes,
+        structure = jax.ShapeDtypeStruct((n,), dtype)
+        basis = _eigenbasis(
+            self._as_operator(state.modes, structure),
             jnp.abs(state.eigenvalues),
-            nonzero,
-            (state.lo, state.used),
+            self._nonzero(state),
+            state.lo,
             space,
             state.packed_structures,
         )
         if state.conjugated and jnp.issubdtype(dtype, jnp.complexfloating):
             basis = conj(basis)
         return basis
+
+
+def _eigenbasis(
+    modes: AbstractLinearOperator,
+    magnitudes: Shaped[Array, " k"],
+    nonzero: Bool[Array, " used"],
+    lo: int,
+    space: Literal["row", "null"],
+    packed_structures: PackedStructures,
+) -> AbstractLinearOperator:
+    """The basis for the row space or null space. Uses as few of the modes as possible,
+    given that at least the `lo` with the largest eigenvalues are in the row space.
+    """
+    (k,) = magnitudes.shape
+    (used,) = nonzero.shape
+    n = modes.out_size()
+    nonzero = jnp.pad(nonzero, (0, k - used))
+
+    if is_diagonal(modes):
+        # Leaving out some of the modes would lose this structure, which is worth more.
+        mask = nonzero if space == "row" else jnp.invert(nonzero)
+        dtype = modes.out_structure().dtype
+        basis = flat_basis(modes.mv, k, dtype, packed_structures, mask)
+        return TaggedLinearOperator(basis, diagonal_tag)
+
+    order = None
+    if space == "null" and used == k and 0 < lo < k:
+        # They are not known to be ordered already, so put the largest first.
+        order = jnp.argsort(magnitudes)[::-1]
+        nonzero = nonzero[order]
+
+    if isinstance(modes, MatrixLinearOperator) or (space == "null" and k < n):
+        # In the latter case, the null space also holds everything orthogonal to the
+        # modes. Finding that takes a QR decomposition of them.
+        v = modes.as_matrix()
+        v = v if order is None else v[:, order]
+        return spectral_basis(v, nonzero, (lo, used), space, packed_structures)
+
+    columns = slice(None, used) if space == "row" else slice(lo, None)
+    indices = (jnp.arange(k) if order is None else order)[columns]
+    if lo == used:
+        mask = None  # The rank is known, and was checked in `init`.
+    else:
+        mask = nonzero[columns]
+        mask = mask if space == "row" else jnp.invert(mask)
+
+    def fn(c):
+        if order is not None or len(indices) < k:
+            c = jnp.zeros(k, c.dtype).at[indices].set(c, unique_indices=True)
+        return modes.mv(c)
+
+    dtype = modes.in_structure().dtype
+    return flat_basis(fn, len(indices), dtype, packed_structures, mask)
+
+
+def real_modes(
+    synthesis: Callable[[Shaped[Array, " k"]], Shaped[Array, " n"]],
+) -> Callable[[Shaped[Array, " k"]], Shaped[Array, " n"]]:
+    """Given the map from `k` coefficients to the sum of that many complex modes of a
+    real operator, returns the same for real modes. These are also orthonormal, and
+    those with nonzero eigenvalues span the same space.
+
+    This requires that the exact complex conjugate of every mode is also a mode, as for
+    Fourier modes. (Numerical eigenvectors may differ from that by a phase.)
+    """
+
+    def fn(c):
+        # The columns are the sum of the real and imaginary parts of each mode. For a
+        # conjugate pair these are `Re q + Im q` and `Re q - Im q`, which are orthogonal
+        # as `q` is orthogonal to `conj(q)`. For Fourier modes this is the Hartley
+        # transform.
+        x = synthesis(c)
+        return x.real + x.imag
+
+    return fn
 
 
 def size_and_dtype(packed_structures: PackedStructures) -> tuple[int, Any]:
