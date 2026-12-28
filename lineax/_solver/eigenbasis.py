@@ -250,9 +250,10 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
             pseudoinverse solution is returned. If `True` then passing a singular
             operator will cause an error to be raised instead.
         - `rcond`: the relative cutoff for the pseudoinverse: eigenvalues whose
-            magnitude is at most `rcond` times the largest are treated as zero. Defaults to a
-            small multiple (currently 2) of `eps * N`, where `eps` is machine epsilon
-            and `N` is the size of the operator. Only used if `well_posed=False`.
+            magnitude is at most `rcond` times the largest are treated as zero. Defaults
+            to a small multiple (currently 2) of `eps * N`, where `eps` is machine
+            epsilon and `N` is the size of the operator. Only used if
+            `well_posed=False`.
 
         Derivatives are not taken through `modes`. This is still correct if they depend
         on the operator, as derivatives of the solution come from the operator itself.
@@ -275,7 +276,8 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         ):
             raise ValueError(
                 "The output of the `modes` of `Eigenbasis` must have the same "
-                "structure as the input and output of the operator, other than its dtype."
+                "structure as the input and output of the operator, other than its "
+                "dtype."
             )
         k = self.modes.in_size()
         if k > n or (k < n and self.well_posed):
