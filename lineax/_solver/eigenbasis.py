@@ -19,11 +19,12 @@ from typing import Any, Literal
 
 import equinox as eqx
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
 
-from .._misc import filter_stop_gradient, resolve_rcond, unit_phase
+from .._misc import resolve_rcond, unit_phase
 from .._operator import (
     AbstractLinearOperator,
     conj,
@@ -235,6 +236,14 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
     This trusts that the operator does have these modes. If not, then the solution will
     silently be incorrect.
 
+    The derivatives of [`lineax.slogdet`][], [`lineax.null_space`][] and
+    [`lineax.row_space`][] also trust that it has the same modes whatever the values of
+    the inputs being differentiated, as for e.g. Fourier modes. This is not true of
+    modes computed from the operator, such as with `jax.numpy.linalg.eigh`: then these
+    raise an error if the modes have a derivative. (Do not avoid this by computing them
+    elsewhere or using `jax.lax.stop_gradient`, or the derivative will silently be
+    incorrect.) The derivatives of [`lineax.linear_solve`][] are correct either way.
+
     This solver can handle singular operators (i.e. zero eigenvalues).
 
     !!! tip
@@ -250,8 +259,9 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
     # `Q^H`. This is built only once as e.g. that of `jax.scipy.fft.idct` has constants
     # that are expensive to compute, and would otherwise be recomputed for every solve.
     _adjoint: AbstractLinearOperator
-    # `Q 1`. Only used if `eigenvalues` is `None`.
-    _sum: Array | None
+    # `Q 1`. Multiplying this by an operator with these modes multiplies each by its
+    # eigenvalue.
+    _sum: Array
     _sum_is_real: Bool[Array, ""]
     # The square of the norm of every mode.
     _square_norm: Real[Array, ""]
@@ -296,12 +306,10 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
             passing a smaller value for those. If `eigenvalues` returns exact zeros,
             then this may be `0`. Only used if `well_posed=False`.
 
-        Derivatives are not taken through `modes` or `eigenvalues`. This is still
-        correct if they depend on the operator, as derivatives of the solution come from
-        the operator itself.
+        `eigenvalues` is not used for derivatives. These come from the operator itself.
         """
-        self.modes = filter_stop_gradient(modes)
-        self.eigenvalues = filter_stop_gradient(eigenvalues)
+        self.modes = modes
+        self.eigenvalues = eigenvalues
         self.well_posed = well_posed
         self.rcond = rcond
 
@@ -314,7 +322,6 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
                 "but they are not a half spectrum of modes, such as "
                 f"`jax.numpy.fft.irfft`: the output has size {n} and the input {k}."
             )
-        # Multiplying this by the operator multiplies each mode by its eigenvalue.
         x = _mv(flat_modes, jnp.ones(k, flat_modes.in_structure().dtype))
         self._adjoint = conj(flat_modes).T
         square_norms = _mv(self._adjoint, x).real
@@ -330,7 +337,7 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
             | jnp.any((multiplicity < 1) | (multiplicity > max_multiplicity)),
             "lineax.Eigenbasis: the modes must be orthogonal, and have the same norm.",
         )
-        self._sum = x if eigenvalues is None else None
+        self._sum = x
         self._sum_is_real = jnp.max(jnp.abs(x.imag), initial=0) <= tol * jnp.max(
             jnp.abs(x.real), initial=0
         )
@@ -379,12 +386,7 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
                 "`well_posed=False`."
             )
         if self.eigenvalues is None:
-            assert self._sum is not None
-            x = self._sum
-            x = x.astype(jnp.result_type(x.dtype, dtype)) if is_complex else x.real
-            y = operator.mv(unravel_solution(x, packed_structures))
-            y = ravel_vector(y, packed_structures)
-            w = _mv(self._adjoint, y) / self._square_norms(y.real.dtype)
+            w = self._eigenvalues_from_product(operator)
         else:
             w = self.eigenvalues(operator)
             if shapes(w) != shapes(self.modes.in_structure()):
@@ -406,10 +408,34 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
                 "lineax.Eigenbasis: the operator is real, but the conjugates of its "
                 "modes are not all modes. (They may differ by a phase.)",
             )
-        if is_half_spectrum:
-            # The conjugates of those that stand for a pair are eigenvalues too.
-            return jnp.concatenate([w, w[self._pairs].conj()]), None, n
-        return w, None, k
+        return self._expand_eigenvalues(w), None, n if is_half_spectrum else k
+
+    def _eigenvalues_from_product(
+        self, operator: AbstractLinearOperator, conjugated: bool = False
+    ) -> Array:
+        """The eigenvalues of `operator`, if it has these modes (or their conjugates).
+        One for each coefficient. This is linear in `operator`.
+        """
+        packed_structures = pack_structures(operator)
+        _, dtype = size_and_dtype(packed_structures)
+        x = self._sum
+        if jnp.issubdtype(dtype, jnp.complexfloating):
+            x = x.astype(jnp.result_type(x.dtype, dtype))
+        else:
+            x = x.real
+        y = operator.mv(
+            unravel_solution(x.conj() if conjugated else x, packed_structures)
+        )
+        y = ravel_vector(y, packed_structures)
+        w = _mv(self._adjoint, y.conj() if conjugated else y)
+        w = w / self._square_norms(y.real.dtype)
+        return w.conj() if conjugated else w
+
+    def _expand_eigenvalues(self, w: Array) -> Array:
+        if self._pairs is None:
+            return w
+        # The conjugates of those that stand for a pair are eigenvalues too.
+        return jnp.concatenate([w, w[self._pairs].conj()])
 
     def _square_norms(self, dtype) -> Array:
         """The diagonal of `Q^H Q` (or its equivalent for a half spectrum)."""
@@ -451,8 +477,21 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         return FunctionLinearOperator(fn, structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
-        del operator, t_operator, state, options
-        return None
+        # As the modes are fixed, the tangents of the eigenvalues are the eigenvalues of
+        # the tangent. So this takes one product with it, and no solves.
+        def fn(operator):
+            w = self._eigenvalues_from_product(operator, state.conjugated)
+            w = self._expand_eigenvalues(w)
+            # Use the value that we already have, as it may be more accurate. But this
+            # can still be differentiated again. (Not `self.eigenvalues(operator)`: that
+            # may not depend on the operator, e.g. if they are known in closed form.)
+            w = state.eigenvalues + (w - lax.stop_gradient(w)).astype(
+                state.eigenvalues.dtype
+            )
+            new_state = eqx.tree_at(lambda s: s.eigenvalues, state, w)
+            return self.slogdet(new_state, options)
+
+        return eqx.filter_jvp(fn, (operator,), (t_operator,))
 
     def assume_full_rank(self):
         return self.well_posed

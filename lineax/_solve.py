@@ -55,6 +55,7 @@ from ._solver import (
     AbstractEigenbasisLinearSolver,
     AutoLinearSolver,
     Cholesky,
+    Eigenbasis,
     LSMR,
     Normal,
     QR,
@@ -240,6 +241,9 @@ def nondifferentiable_inputs(
         # raise, as e.g. `y0` can change the solution.
         preconditioner = filter_stop_gradient(options["preconditioner"])
         options = {**options, "preconditioner": preconditioner}
+    if name in ("linear_solve", "inv_quad") and isinstance(solver, Eigenbasis):
+        # The same is true of the modes of an operator: they do not change the solution.
+        solver = filter_stop_gradient(solver)
     options = eqxi.nondifferentiable(options, name=f"`lineax.{name}(..., options=...)`")
     solver = eqxi.nondifferentiable(solver, name=f"`lineax.{name}(..., solver=...)`")
     return options, solver

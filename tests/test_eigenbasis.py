@@ -22,7 +22,7 @@ import jax.random as jr
 import lineax as lx
 import pytest
 
-from .helpers import tree_allclose
+from .helpers import _zero_circulant_modes, tree_allclose
 
 
 _shape = (4, 5)
@@ -292,3 +292,111 @@ def test_invalid_eigenvalues():
     solver = lx.Eigenbasis(operator, eigenvalues=lambda _: jnp.ones(2))
     with pytest.raises(ValueError, match="return the same structure"):
         lx.linear_solve(operator, jnp.ones(3), solver)
+
+
+def _screened(c, shape, tags=lx.symmetric_tag):
+    structure = jax.ShapeDtypeStruct(shape, jnp.float64)
+    fn = lambda x: c * x + _neumann_laplacian(x)
+    return lx.FunctionLinearOperator(fn, structure, tags)
+
+
+@pytest.mark.parametrize("known", (False, True))
+def test_slogdet_derivative_closed_form(known):
+    # `eigenvalues` does not depend on its argument here, so can't be used for the
+    # derivative.
+    shape = (4, 5)
+    w = _neumann_eigenvalues(shape)
+
+    def fn(c):
+        known_w = jax.lax.stop_gradient(w + c)
+        eigenvalues = (lambda _: known_w) if known else None
+        solver = lx.Eigenbasis(_cosine_modes(shape), eigenvalues=eigenvalues)
+        return lx.slogdet(_screened(c, shape), solver)[1]
+
+    c = jnp.array(0.7)
+    assert tree_allclose(fn(c), jnp.sum(jnp.log(w + c)))
+    assert tree_allclose(jax.grad(fn)(c), jnp.sum(1 / (w + c)))
+    assert tree_allclose(jax.grad(jax.grad(fn))(c), -jnp.sum(1 / (w + c) ** 2))
+
+
+@pytest.mark.parametrize("half", (False, True))
+@pytest.mark.parametrize("transform", ("none", "transpose", "conj"))
+@pytest.mark.parametrize("dtype", _dtypes)
+def test_slogdet_derivative_nonsymmetric(dtype, transform, half, getkey):
+    if half and dtype == jnp.complex128:
+        pytest.skip("A half spectrum is only for real operators.")
+    n = 6
+    column = _zero_circulant_modes(jr.normal(getkey(), (n,), dtype))
+    t_column = _zero_circulant_modes(jr.normal(getkey(), (n,), dtype))
+    if half:
+        modes = _half_spectrum_modes((n,), "backward")
+    else:
+        structure = jax.ShapeDtypeStruct((n,), jnp.complex128)
+        modes = lx.FunctionLinearOperator(jnp.fft.ifft, structure)
+
+    def slogdet(solver):
+        def fn(column):
+            # Untagged, so that nothing else can use that this is circulant.
+            matrix = lx.CirculantLinearOperator(column).as_matrix()
+            operator = lx.MatrixLinearOperator(matrix)
+            state = None
+            if transform != "none":
+                init = jax.lax.stop_gradient(matrix)
+                state = solver.init(lx.MatrixLinearOperator(init), {})
+                if transform == "transpose":
+                    operator, state = operator.T, solver.transpose(state, {})[0]
+                else:
+                    operator, state = lx.conj(operator), solver.conj(state, {})[0]
+            if state is None:
+                return lx.slogdet(operator, solver)
+            return lx.slogdet(operator, solver, state=state)
+
+        (sign, lad), (t_sign, t_lad) = eqx.filter_jvp(fn, (column,), (t_column,))
+        t_sign = jnp.zeros_like(sign) if t_sign is None else t_sign
+        return lad, t_lad, sign, t_sign
+
+    def reference(column):
+        w = jnp.fft.fft(column)
+        nonzero = jnp.abs(w) > 1e-8
+        w = jnp.where(nonzero, w, 1)
+        w = w.conj() if transform == "conj" else w
+        lad = jnp.sum(jnp.log(jnp.abs(w)))
+        sign = jnp.exp(1j * jnp.sum(jnp.angle(w)))
+        return (sign if dtype == jnp.complex128 else sign.real), lad
+
+    (sign, lad), (t_sign, t_lad) = jax.jvp(reference, (column,), (t_column,))
+    out = slogdet(lx.Eigenbasis(modes))
+    assert tree_allclose(out, (lad, t_lad, sign, t_sign))
+
+
+@pytest.mark.parametrize("space", (lx.null_space, lx.row_space))
+def test_basis_is_constant(space):
+    shape = (4, 5)
+    solver = lx.Eigenbasis(_cosine_modes(shape))
+
+    def fn(scale):
+        structure = jax.ShapeDtypeStruct(shape, jnp.float64)
+        tags = (lx.symmetric_tag, lx.RankTag(19))
+        operator = lx.FunctionLinearOperator(
+            lambda x: scale * _neumann_laplacian(x), structure, tags
+        )
+        return space(operator, solver).as_matrix()
+
+    _, t_out = eqx.filter_jvp(fn, (jnp.array(1.0),), (jnp.array(1.0),))
+    assert t_out is None or jnp.all(t_out == 0)
+
+
+@pytest.mark.parametrize("fn", (lx.slogdet, lx.null_space, lx.row_space))
+def test_modes_from_operator_raise(fn, getkey):
+    # The modes are not constant, but these derivatives assume that they are.
+    a, t_a = jr.normal(getkey(), (4, 4)), jr.normal(getkey(), (4, 4))
+
+    def run(a):
+        a = a + a.T
+        solver = lx.Eigenbasis(lx.MatrixLinearOperator(jnp.linalg.eigh(a)[1]))
+        out = fn(lx.MatrixLinearOperator(a), solver)
+        return out[1] if fn is lx.slogdet else out.as_matrix()
+
+    run(a)
+    with pytest.raises(RuntimeError, match="solver"):
+        jax.jvp(run, (a,), (t_a,))
