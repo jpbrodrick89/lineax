@@ -188,6 +188,11 @@ def check_rank_range(
     on purpose, so the upper bound is not checked, and a lower bound above it is checked
     only up to it: if the operator has rank at least `lo > kept_rank`, then the
     `kept_rank` values that a sketch keeps all lie above the cutoff (almost surely).
+
+    With `rcond=0`, no value is negligible because of its size, so there is no tolerance
+    with which to judge those that `solver` leaves out. So the upper bound is not
+    checked then either, unless `kept_rank` is `None`, for a solver that does not
+    truncate.
     """
     (size,) = values.shape
     lo, hi = rank_range(operator)
@@ -201,6 +206,10 @@ def check_rank_range(
         solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
     )
     cutoff = rcond * jnp.max(magnitudes)
+    if lo == kept_rank:
+        hint = "use `rcond=0` if you are certain of the rank, "
+    else:
+        hint = ""
     if lo > 0:
         values = eqx.error_if(
             values,
@@ -211,18 +220,23 @@ def check_rank_range(
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond` (e.g. a composition of individually "
             "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond`, "
-            "or set `EQX_ON_ERROR=off` to skip this check.",
+            f"{hint}or set `EQX_ON_ERROR=off` to skip this check.",
         )
     if hi < size:
+        too_many = jnp.sum(magnitudes > cutoff) > hi
+        if kept_rank is not None:
+            # If `rcond` is a constant zero then XLA removes the check altogether.
+            too_many = too_many & (rcond > 0)
         values = eqx.error_if(
             values,
-            jnp.sum(magnitudes > cutoff) > hi,
+            too_many,
             f"lineax.{name}: the operator was declared (by its rank tags, or by "
             f"composition rules) to have rank at most {hi}, but more than {hi} of its "
             "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag, increase `rcond` if you intend a "
-            "low-rank approximation, or set `EQX_ON_ERROR=off` to skip this check.",
+            f"low-rank approximation, {hint}or set `EQX_ON_ERROR=off` to skip this "
+            "check.",
         )
     return values
 

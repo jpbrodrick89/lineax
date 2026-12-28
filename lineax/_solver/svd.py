@@ -207,7 +207,11 @@ SVD.__init__.__doc__ = """**Arguments**:
     the shape of the operator. (I.e. `N` is the output size and `M` is the input size.)
     This is not small for large operators in single precision (about 0.02 for
     `N = 100000`), so consider passing a smaller value for those. A negative value is
-    replaced with machine epsilon.
+    replaced with machine epsilon. If the
+    exact rank `r` of the operator is declared (with [`lineax.RankTag`][]), then pass
+    `0` to always use the `r` largest, however small. The others are then assumed to be
+    roundoff error, and are not checked. Don't do this with only an upper bound on the
+    rank, as any roundoff error within it is then used.
 """
 
 
