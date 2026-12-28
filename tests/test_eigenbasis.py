@@ -294,35 +294,66 @@ def test_invalid_eigenvalues():
         lx.linear_solve(operator, jnp.ones(3), solver)
 
 
-def _screened(c, shape, tags=lx.symmetric_tag):
-    structure = jax.ShapeDtypeStruct(shape, jnp.float64)
-    fn = lambda x: c * x + _neumann_laplacian(x)
-    return lx.FunctionLinearOperator(fn, structure, tags)
+class _Screened(lx.FunctionLinearOperator):
+    c: jax.Array
+
+    def __init__(self, c, shape):
+        structure = jax.ShapeDtypeStruct(shape, jnp.float64)
+        super().__init__(_neumann_laplacian, structure, lx.symmetric_tag)
+        self.c = c
+
+    def mv(self, vector):
+        return self.c * vector + super().mv(vector)
 
 
 @pytest.mark.parametrize("known", (False, True))
 def test_slogdet_derivative_closed_form(known):
-    # `eigenvalues` does not depend on its argument here, so can't be used for the
-    # derivative.
     shape = (4, 5)
     w = _neumann_eigenvalues(shape)
 
-    def fn(c):
-        known_w = jax.lax.stop_gradient(w + c)
-        eigenvalues = (lambda _: known_w) if known else None
+    @jax.jit
+    def fn(c, w):
+        # This closes over `w`, which is a tracer, but not one with a derivative.
+        eigenvalues = (lambda operator: w + operator.c) if known else None
         solver = lx.Eigenbasis(_cosine_modes(shape), eigenvalues=eigenvalues)
-        return lx.slogdet(_screened(c, shape), solver)[1]
+        return lx.slogdet(_Screened(c, shape), solver)[1]
 
     c = jnp.array(0.7)
-    assert tree_allclose(fn(c), jnp.sum(jnp.log(w + c)))
-    assert tree_allclose(jax.grad(fn)(c), jnp.sum(1 / (w + c)))
-    assert tree_allclose(jax.grad(jax.grad(fn))(c), -jnp.sum(1 / (w + c) ** 2))
+    assert tree_allclose(fn(c, w), jnp.sum(jnp.log(w + c)))
+    assert tree_allclose(jax.grad(fn)(c, w), jnp.sum(1 / (w + c)))
+    assert tree_allclose(jax.grad(jax.grad(fn))(c, w), -jnp.sum(1 / (w + c) ** 2))
+    batch_c = jnp.array([0.7, 1.1])
+    out = jax.vmap(jax.grad(fn), in_axes=(0, None))(batch_c, w)
+    assert tree_allclose(out, jnp.stack([jnp.sum(1 / (w + c)) for c in batch_c]))
 
 
+@pytest.mark.parametrize("jit", (False, True))
+def test_slogdet_eigenvalues_close_over_derivative(jit):
+    shape = (4, 5)
+    w = _neumann_eigenvalues(shape)
+
+    def fn(c, space):
+        solver = lx.Eigenbasis(_cosine_modes(shape), eigenvalues=lambda _: w + c)
+        operator = _Screened(c, shape)
+        if space == "solve":
+            return jnp.sum(lx.linear_solve(operator, w, solver).value)
+        return lx.slogdet(operator, solver)[1]
+
+    transform = jax.jit if jit else lambda x: x
+    c = jnp.array(0.7)
+    with pytest.raises(RuntimeError, match="solver"):
+        jax.grad(transform(lambda c: fn(c, "slogdet")))(c)
+    # The derivative of a solve does not use the eigenvalues, so this is fine. The sum
+    # of the solution is that of `w`, divided by the eigenvalue of the constant mode.
+    grad = jax.grad(transform(lambda c: fn(c, "solve")))(c)
+    assert tree_allclose(grad, -jnp.sum(w) / c**2)
+
+
+@pytest.mark.parametrize("known", (False, True))
 @pytest.mark.parametrize("half", (False, True))
 @pytest.mark.parametrize("transform", ("none", "transpose", "conj"))
 @pytest.mark.parametrize("dtype", _dtypes)
-def test_slogdet_derivative_nonsymmetric(dtype, transform, half, getkey):
+def test_slogdet_derivative_nonsymmetric(dtype, transform, half, known, getkey):
     if half and dtype == jnp.complex128:
         pytest.skip("A half spectrum is only for real operators.")
     n = 6
@@ -365,7 +396,9 @@ def test_slogdet_derivative_nonsymmetric(dtype, transform, half, getkey):
         return (sign if dtype == jnp.complex128 else sign.real), lad
 
     (sign, lad), (t_sign, t_lad) = jax.jvp(reference, (column,), (t_column,))
-    out = slogdet(lx.Eigenbasis(modes))
+    fft = jnp.fft.rfft if half else jnp.fft.fft
+    eigenvalues = (lambda op: fft(op.as_matrix()[:, 0])) if known else None
+    out = slogdet(lx.Eigenbasis(modes, eigenvalues=eigenvalues))
     assert tree_allclose(out, (lad, t_lad, sign, t_sign))
 
 

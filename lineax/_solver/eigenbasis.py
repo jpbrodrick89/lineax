@@ -19,7 +19,6 @@ from typing import Any, Literal
 
 import equinox as eqx
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
@@ -306,7 +305,10 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
             passing a smaller value for those. If `eigenvalues` returns exact zeros,
             then this may be `0`. Only used if `well_posed=False`.
 
-        `eigenvalues` is not used for derivatives. These come from the operator itself.
+        [`lineax.slogdet`][] differentiates through `eigenvalues`, so this must get
+        anything that is being differentiated from the operator that it is passed:
+        anything else is treated as a constant. (Or raises an error, if that has a
+        derivative.) The derivatives of [`lineax.linear_solve`][] do not use this.
         """
         self.modes = modes
         self.eigenvalues = eigenvalues
@@ -388,19 +390,7 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         if self.eigenvalues is None:
             w = self._eigenvalues_from_product(operator)
         else:
-            w = self.eigenvalues(operator)
-            if shapes(w) != shapes(self.modes.in_structure()):
-                raise ValueError(
-                    "The function passed as the `eigenvalues` of `Eigenbasis` must "
-                    "return the same structure as the input of its `modes`."
-                )
-            real_dtype = jnp.finfo(dtype).dtype
-            with jax.numpy_dtype_promotion("standard"):
-                complex_dtype = jnp.result_type(real_dtype, jnp.complex64)
-            w = [jnp.asarray(x).reshape(-1) for x in jtu.tree_leaves(w)]
-            any_complex = any(jnp.iscomplexobj(x) for x in w)
-            w = [x.astype(complex_dtype if any_complex else real_dtype) for x in w]
-            w = jnp.concatenate(w)
+            w = self._eigenvalues_from_function(operator)
         if not is_complex and not is_half_spectrum:
             w = eqx.error_if(
                 w,
@@ -430,6 +420,41 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         w = _mv(self._adjoint, y.conj() if conjugated else y)
         w = w / self._square_norms(y.real.dtype)
         return w.conj() if conjugated else w
+
+    def _eigenvalues_from_function(self, operator: AbstractLinearOperator) -> Array:
+        """As `_eigenvalues_from_product`, but using `self.eigenvalues`."""
+        assert self.eigenvalues is not None
+        _, dtype = size_and_dtype(pack_structures(operator))
+        w = self.eigenvalues(operator)
+        shapes = lambda x: jtu.tree_map(lambda y: jnp.shape(y), x)
+        if shapes(w) != shapes(self.modes.in_structure()):
+            raise ValueError(
+                "The function passed as the `eigenvalues` of `Eigenbasis` must return "
+                "the same structure as the input of its `modes`."
+            )
+        real_dtype = jnp.finfo(dtype).dtype
+        with jax.numpy_dtype_promotion("standard"):
+            complex_dtype = jnp.result_type(real_dtype, jnp.complex64)
+        w = [jnp.asarray(x).reshape(-1) for x in jtu.tree_leaves(w)]
+        any_complex = any(jnp.iscomplexobj(x) for x in w)
+        w = [x.astype(complex_dtype if any_complex else real_dtype) for x in w]
+        return jnp.concatenate(w)
+
+    def hoist_closure(
+        self, operator: AbstractLinearOperator, state: EigenbasisState
+    ) -> "Eigenbasis":
+        """Makes any arrays that `self.eigenvalues` closes over part of this PyTree, so
+        that it can be called when differentiating. Then it is an error to differentiate
+        with respect to them, as for any other part of a solver.
+        """
+        if self.eigenvalues is None:
+            return self
+        return eqx.tree_at(
+            lambda s: s.eigenvalues,
+            self,
+            eqx.filter_closure_convert(self.eigenvalues, _with_modes(operator, state)),
+            is_leaf=lambda x: x is self.eigenvalues,
+        )
 
     def _expand_eigenvalues(self, w: Array) -> Array:
         if self._pairs is None:
@@ -477,17 +502,15 @@ class Eigenbasis(AbstractEigenbasisLinearSolver):
         return FunctionLinearOperator(fn, structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
-        # As the modes are fixed, the tangents of the eigenvalues are the eigenvalues of
-        # the tangent. So this takes one product with it, and no solves.
+        # As the modes are fixed, this only needs the derivatives of the eigenvalues,
+        # and no solves.
         def fn(operator):
-            w = self._eigenvalues_from_product(operator, state.conjugated)
+            if self.eigenvalues is None:
+                w = self._eigenvalues_from_product(operator, state.conjugated)
+            else:
+                operator = _with_modes(operator, state)
+                w = self._eigenvalues_from_function(operator)
             w = self._expand_eigenvalues(w)
-            # Use the value that we already have, as it may be more accurate. But this
-            # can still be differentiated again. (Not `self.eigenvalues(operator)`: that
-            # may not depend on the operator, e.g. if they are known in closed form.)
-            w = state.eigenvalues + (w - lax.stop_gradient(w)).astype(
-                state.eigenvalues.dtype
-            )
             new_state = eqx.tree_at(lambda s: s.eigenvalues, state, w)
             return self.slogdet(new_state, options)
 
@@ -562,6 +585,16 @@ def _real_modes(x: Array) -> Array:
     orthogonal to `conj(q)`. For Fourier modes this is the Hartley transform.
     """
     return x.real + x.imag
+
+
+def _with_modes(
+    operator: AbstractLinearOperator, state: EigenbasisState
+) -> AbstractLinearOperator:
+    """Returns an operator with the same eigenvalues as `state`, for the modes `Q` of
+    the solver, given the operator with that state.
+    """
+    # `(conj(Q) Λ conj(Q)^H)^T = Q Λ Q^H`
+    return operator.T if state.conjugated else operator
 
 
 def _is_half_spectrum(modes: AbstractLinearOperator) -> bool:

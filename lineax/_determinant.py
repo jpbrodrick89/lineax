@@ -40,7 +40,7 @@ from ._solve import (
     partial_isometry_fast_path,
     resolve_state,
 )
-from ._solver import AutoLinearSolver
+from ._solver import AutoLinearSolver, Eigenbasis
 from ._solver.normal import Normal
 
 
@@ -223,6 +223,8 @@ def slogdet(
     ):
         return _hermitian_partial_isometry_slogdet(operator, solver)
     state = resolve_state(operator, solver, state, options)
+    if isinstance(solver, Eigenbasis):
+        solver = solver.hoist_closure(operator, state)
     options, solver = nondifferentiable_inputs("slogdet", options, solver)
     sign, logabsdet = _slogdet(operator, solver, options, state)
     if partial_isometry:
