@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools as ft
+import math
 
 import equinox as eqx
 import jax
@@ -30,6 +31,14 @@ _dtypes = (jnp.float64, jnp.complex128)
 
 def _fourier_modes(structure=jax.ShapeDtypeStruct(_shape, jnp.complex128)):
     return lx.FunctionLinearOperator(ft.partial(jnp.fft.ifft2, norm="ortho"), structure)
+
+
+def _half_spectrum_modes(shape, norm="ortho", dtype=jnp.complex128):
+    axes = tuple(range(len(shape)))
+    return lx.FunctionLinearOperator(
+        ft.partial(jnp.fft.irfftn, s=shape, axes=axes, norm=norm),
+        jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // 2 + 1), dtype),
+    )
 
 
 def _convolution(getkey, dtype, tags=()):
@@ -154,3 +163,78 @@ def test_recompilation(getkey):
                 vector = jnp.ones(_shape)
             solve(operator, vector, solver, solver.init(operator, {}))
         assert num_traces == 1
+
+
+@pytest.mark.parametrize("tags", ((), (lx.MinRankTag(1),)))
+@pytest.mark.parametrize("shape", ((1,), (2,), (7,), (8,), (4, 5), (4, 6), (3, 4, 2)))
+def test_half_spectrum(shape, tags, getkey):
+    spectrum = jnp.fft.fftn(jr.normal(getkey(), shape))
+    # The second is a conjugate pair with a coefficient each in the half spectrum, if
+    # there is more than one dimension.
+    for index in ((1,) * len(shape), (1,) + (0,) * (len(shape) - 1)):
+        if math.prod(shape) > 2:
+            spectrum = spectrum.at[index].set(0).at[tuple(-i for i in index)].set(0)
+    structure = jax.ShapeDtypeStruct(shape, jnp.float64)
+    operator = lx.FunctionLinearOperator(
+        lambda x: jnp.fft.ifftn(spectrum * jnp.fft.fftn(x)).real, structure, tags
+    )
+    matrix = operator.as_matrix()
+    vector = jr.normal(getkey(), shape)
+    solver = lx.Eigenbasis(_half_spectrum_modes(shape))
+    state = solver.init(operator, {})
+    for transform, op, transformed_state in (
+        (lambda x: x, operator, state),
+        (lambda x: x.T, operator.T, solver.transpose(state, {})[0]),
+    ):
+        a = transform(matrix)
+        pinv = jnp.linalg.pinv(a, rtol=1e-10)
+        solution = lx.linear_solve(op, vector, solver, state=transformed_state)
+        assert tree_allclose(solution.value.reshape(-1), pinv @ vector.reshape(-1))
+        assert solution.stats["rank"] == jnp.linalg.matrix_rank(a, rtol=1e-10)
+        n = len(a)
+        for space, projection in (
+            (lx.row_space, pinv @ a),
+            (lx.null_space, jnp.eye(n) - pinv @ a),
+        ):
+            z = space(op, solver, state=transformed_state).as_matrix()
+            assert z.dtype == jnp.float64
+            assert tree_allclose(z @ z.T, projection)
+            assert z.shape[1] == (n if space is lx.row_space else n - lx.min_rank(op))
+    s = jnp.linalg.svd(matrix, compute_uv=False)
+    s = jnp.where(s > 1e-10 * s[0], s, 1)
+    _, logabsdet = lx.slogdet(operator, solver)
+    assert tree_allclose(logabsdet, jnp.sum(jnp.log(s)))
+
+
+@pytest.mark.parametrize("n", (7, 8))
+def test_matches_circulant(n, getkey):
+    column, t_column = jr.normal(getkey(), (n,)), jr.normal(getkey(), (n,))
+    vector = jr.normal(getkey(), (n,))
+
+    def solve(solver):
+        def fn(column):
+            operator = lx.CirculantLinearOperator(column)
+            x = lx.linear_solve(operator, vector, solver).value
+            return x, lx.slogdet(operator, solver)
+
+        (x, slogdet), (t_x, (_, t_logabsdet)) = eqx.filter_jvp(
+            fn, (column,), (t_column,)
+        )
+        return x, slogdet, t_x, t_logabsdet
+
+    for well_posed in (True, False):
+        modes = _half_spectrum_modes((n,))
+        out = solve(lx.Eigenbasis(modes, well_posed=well_posed))
+        assert tree_allclose(out, solve(lx.Circulant(well_posed=well_posed)))
+
+
+def test_invalid_half_spectrum(getkey):
+    operator = lx.CirculantLinearOperator(jr.normal(getkey(), (6,)))
+    vector = jnp.ones(6)
+    solver = lx.Eigenbasis(_half_spectrum_modes((6,), norm="backward"))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="not a half spectrum"):
+        lx.linear_solve(operator, vector, solver)
+    solver = lx.Eigenbasis(_half_spectrum_modes((6,)))
+    operator = lx.CirculantLinearOperator(jr.normal(getkey(), (6,), jnp.complex128))
+    with pytest.raises(ValueError, match="only be used for a real operator"):
+        lx.linear_solve(operator, vector.astype(jnp.complex128), solver)
