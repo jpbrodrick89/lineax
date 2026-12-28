@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 import equinox as eqx
 import jax
+import jax.lax as lax
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from jaxtyping import Array, ArrayLike, Bool, PyTree, Real, Shaped
@@ -208,8 +209,7 @@ class AbstractEigenbasisLinearSolver(AbstractDirectLinearSolver[EigenbasisState]
         magnitudes = jnp.abs(state.eigenvalues)
         nonzero = self._nonzero(state)
         if _is_half_spectrum(modes):
-            modes, indices = _expand_half_spectrum(modes, n)
-            magnitudes, nonzero = magnitudes[indices], nonzero[indices]
+            modes = _expand_half_spectrum(modes)
         basis = _eigenbasis(
             modes,
             magnitudes,
@@ -611,50 +611,27 @@ def _is_half_spectrum(modes: AbstractLinearOperator) -> bool:
     ) and not jnp.issubdtype(modes.out_structure().dtype, jnp.complexfloating)
 
 
-def _expand_half_spectrum(
-    modes: AbstractLinearOperator, n: int
-) -> tuple[AbstractLinearOperator, Shaped[Array, " n"]]:
-    """Returns `n` real orthonormal modes that span the same space as the half spectrum
-    `modes`, and the index of a coefficient with the same eigenvalue (up to conjugation)
-    as each.
+def _expand_half_spectrum(modes: AbstractLinearOperator) -> AbstractLinearOperator:
+    """Returns real orthonormal modes that span the same space as the half spectrum
+    `modes`, in the same order as the eigenvalues: one for each coefficient, and then
+    one for each of those that stand for a conjugate pair.
     """
-    k = modes.in_size()
-    adjoint = conj(modes).T
+    n, k = modes.out_size(), modes.in_size()
+    # How many modes each coefficient stands for.
+    multiplicity = jnp.round(_mv(conj(modes).T, _mv(modes, jnp.ones(k))).real)
+    (pairs,) = jnp.nonzero(multiplicity == 2, size=n - k, fill_value=0)
 
-    def project(c):
-        return _mv(adjoint, _mv(modes, c)).real
-
-    # How many modes each coefficient stands for: itself, or a conjugate pair.
-    multiplicity = jnp.round(project(jnp.ones(k)))
-    index = jnp.arange(k)
-    # If the other mode of a pair has a coefficient of its own, then `project` averages
-    # the two. So applying it to the index of each gives the index of the other. (In two
-    # parts, as large ones are not exact in single precision.)
-    partner = jnp.zeros_like(index)
-    for part, scale in ((index % 1024, 1), (index // 1024, 1024)):
-        part = part.astype(multiplicity.dtype)
-        average = project(part) / multiplicity
-        partner = partner + scale * jnp.round(2 * average - part).astype(index.dtype)
-    # Every coefficient has a real and an imaginary part, and we need `n` in total. A
-    # pair with one coefficient needs both. A pair with two coefficients needs the real
-    # part of one and the imaginary part of the other. A real mode needs the real part.
-    is_pair = multiplicity == 2
-    needs_real = is_pair | (index <= partner)
-    needs_imag = is_pair | (index > partner)
-    needed = jnp.concatenate([needs_real, needs_imag])
-    (chosen,) = jnp.nonzero(needed, size=n, fill_value=0)
-    chosen = eqx.error_if(
-        chosen,
-        jnp.sum(needed) != n,
-        "lineax: could not find the conjugate pairs of a half spectrum of modes.",
-    )
-    scale = 1 / jnp.sqrt(jnp.where(partner == index, multiplicity, multiplicity / 2))
-
+    # Let `q` be the complex mode of the coefficient `e`, and `H` be `modes`. Then
+    # `H(e) = m Re(q)` and `H(ie) = -m Im(q)`, for a multiplicity `m`. So the real mode
+    # `Re(q) + Im(q)` (see `_real_modes`) is `H((1 - i) e) / m`, and that of the
+    # conjugate of `q` is `H((1 + i) e) / m`.
     def fn(c):
-        parts = jnp.zeros(2 * k, c.dtype).at[chosen].set(c, unique_indices=True)
-        return _mv(modes, scale * (parts[:k] + 1j * parts[k:]))
+        real = c[:k].at[pairs].add(c[k:])
+        imag = (-c[:k]).at[pairs].add(c[k:])
+        return _mv(modes, lax.complex(real / multiplicity, imag / multiplicity))
 
-    return FunctionLinearOperator(fn, modes.out_structure()), chosen % k
+    dtype = modes.out_structure().dtype
+    return FunctionLinearOperator(fn, jax.ShapeDtypeStruct((n,), dtype))
 
 
 def _mv(modes: AbstractLinearOperator, x: Array) -> Array:
