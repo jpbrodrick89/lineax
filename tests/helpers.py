@@ -781,6 +781,6 @@ def unpack_state(state) -> tuple[Any, tuple[int, int]]:
     eigendecomposition solver.
     """
     if isinstance(state, EigenbasisState):
-        return (state.eigenvalues, state.modes), (state.lo, state.used)
+        return (state.eigenvalues, state.factors), (state.lo, state.used)
     factors, ranks, _ = state
     return factors, ranks.value

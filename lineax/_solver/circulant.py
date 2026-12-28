@@ -24,7 +24,7 @@ from .._operator import (
     FunctionLinearOperator,
     is_circulant,
 )
-from .eigenbasis import AbstractEigenbasisLinearSolver, real_modes
+from .eigenbasis import AbstractEigenbasisLinearSolver
 
 
 class Circulant(AbstractEigenbasisLinearSolver):
@@ -63,7 +63,7 @@ class Circulant(AbstractEigenbasisLinearSolver):
             eigenvalues = jnp.concatenate([half, rest])
         return eigenvalues, None, n
 
-    def _divide(self, modes, divisor, vector):
+    def _divide(self, factors, divisor, vector):
         n = len(vector)
         if n == 0:
             return vector
@@ -72,11 +72,8 @@ class Circulant(AbstractEigenbasisLinearSolver):
         # The operator is real too, so half of the eigenvalues are redundant.
         return jnp.fft.irfft(jnp.fft.rfft(vector) / divisor[: n // 2 + 1], n=n)
 
-    def _as_operator(self, modes, structure):
-        synthesis = ft.partial(jnp.fft.ifft, norm="ortho")
-        if not jnp.issubdtype(structure.dtype, jnp.complexfloating):
-            synthesis = real_modes(synthesis)
-        return FunctionLinearOperator(synthesis, structure)
+    def _modes(self, factors, structure):
+        return FunctionLinearOperator(ft.partial(jnp.fft.ifft, norm="ortho"), structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         # This takes an FFT of the first column and its tangent, and no solves.

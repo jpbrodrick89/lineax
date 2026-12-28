@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools as ft
-import math
 import re
 from typing import Any
 
@@ -28,7 +26,7 @@ import numpy as np
 import pytest
 from jaxtyping import ArrayLike, Real
 from lineax._solve import partial_isometry_fast_path
-from lineax._solver.eigenbasis import AbstractEigenbasisLinearSolver, real_modes
+from lineax._solver.eigenbasis import AbstractFixedBasisLinearSolver
 from lineax._solver.ormqr import ormqr
 
 from .helpers import _zero_circulant_modes, finite_difference_jvp, tree_allclose
@@ -966,34 +964,21 @@ def test_circulant_repeated_singular_values(space, dtype, getkey):
     np.testing.assert_allclose(t_fft, t_ref, rtol=1e-7, atol=1e-10)
 
 
-class _PeriodicConvolution(AbstractEigenbasisLinearSolver):
+class _PeriodicConvolution(AbstractFixedBasisLinearSolver):
     """Solver for a 2D periodic convolution, i.e. a block-circulant operator with
     circulant blocks. Its modes are the 2D Fourier modes.
     """
 
     rcond: Real[ArrayLike, ""] | None = None
     shape: tuple[int, int] = eqx.field(static=True, default=(4, 5))
+    phase: float = 0.0
 
-    def _fft(self, x, fft):
-        return fft(x.reshape(self.shape), norm="ortho").reshape(-1)
+    def _modes(self, factors, structure):
+        def fn(c):
+            c = c.at[7].multiply(jnp.exp(1j * self.phase))
+            return jnp.fft.ifft2(c.reshape(self.shape), norm="ortho").reshape(-1)
 
-    def _decompose(self, operator):
-        kernel = operator.as_matrix()[:, 0]
-        w = self._fft(kernel, jnp.fft.fft2) * math.sqrt(len(kernel))
-        return w, None, len(w)
-
-    def _divide(self, modes, divisor, vector):
-        x = self._fft(self._fft(vector, jnp.fft.fft2) / divisor, jnp.fft.ifft2)
-        return x if jnp.iscomplexobj(vector) else x.real
-
-    def _as_operator(self, modes, structure):
-        synthesis = ft.partial(self._fft, fft=jnp.fft.ifft2)
-        if not jnp.issubdtype(structure.dtype, jnp.complexfloating):
-            synthesis = real_modes(synthesis)
-        return lx.FunctionLinearOperator(synthesis, structure)
-
-    def slogdet_jvp(self, operator, t_operator, state, options):
-        return None
+        return lx.FunctionLinearOperator(fn, structure)
 
     def assume_full_rank(self):
         return False
@@ -1033,3 +1018,9 @@ def test_custom_eigenbasis_solver(tags, dtype, getkey):
             assert tree_allclose(z @ z.conj().T, projection)
             if space is lx.null_space:
                 assert z.shape[1] == 20 - lx.min_rank(operator)
+
+    if dtype == jnp.float64:
+        # Then the exact conjugate of this mode is not a mode.
+        with pytest.raises(eqx.EquinoxRuntimeError, match="differ by a phase"):
+            solver = _PeriodicConvolution(shape=shape, phase=0.7)
+            lx.linear_solve(lx.MatrixLinearOperator(matrix), vector, solver)

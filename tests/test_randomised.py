@@ -102,7 +102,7 @@ def test_oversample(oversample, max_rank, sketch_size, getkey):
     solver = lx.RandomisedHEVD(oversample=oversample)
     state = solver.init(operator, {})
     assert state.eigenvalues.shape == (sketch_size,)
-    assert state.modes.shape == (20, sketch_size)
+    assert state.factors.shape == (20, sketch_size)
     assert (state.lo, state.used) == (0, max_rank)
     check_solution(operator, solver, lx.HEVD())
 

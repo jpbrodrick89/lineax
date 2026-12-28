@@ -52,10 +52,10 @@ class Diagonal(AbstractEigenbasisLinearSolver):
             diag = jnp.ones_like(diag)
         return diag, None, len(diag)
 
-    def _divide(self, modes, divisor, vector):
+    def _divide(self, factors, divisor, vector):
         return vector / divisor
 
-    def _as_operator(self, modes, structure):
+    def _modes(self, factors, structure):
         return IdentityLinearOperator(structure)
 
     def slogdet_jvp(self, operator, t_operator, state, options):

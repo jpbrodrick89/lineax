@@ -138,13 +138,13 @@ class AbstractHEVD(AbstractEigenbasisLinearSolver):
                 w, v = w[order], v[:, order]
         return _check_semidefinite(self, operator, w, r), v, r
 
-    def _divide(self, modes, divisor, vector):
-        v = modes[:, : len(divisor)]
+    def _divide(self, factors, divisor, vector):
+        v = factors[:, : len(divisor)]
         coefficients = jnp.matmul(v.conj().T, vector, precision=lax.Precision.HIGHEST)
         return jnp.matmul(v, coefficients / divisor, precision=lax.Precision.HIGHEST)
 
-    def _as_operator(self, modes, structure):
-        return MatrixLinearOperator(modes)
+    def _modes(self, factors, structure):
+        return MatrixLinearOperator(factors)
 
     def slogdet_jvp(self, operator, t_operator, state, options):
         del operator, t_operator, state, options
