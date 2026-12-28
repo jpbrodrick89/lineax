@@ -49,7 +49,7 @@ from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
 
 
 # The static pair is the operator's rank range `(lo, hi)`, as certified in `init`.
-# With a smaller `target_rank`, `hi` is that instead, and `lo` is 0 if it was larger.
+# With a smaller `target_rank`, `hi` is that instead, and `lo` is at most that.
 # `compute` uses only the leading `hi` eigenpairs (when `hi` is less than the number of
 # eigenpairs, `init` orders them by descending magnitude so that these are a leading
 # slice), and when `lo == hi` every one of those is known to lie above the rcond cutoff,
@@ -105,13 +105,16 @@ def _check_semidefinite(
         # The order relied on the tag, so check that `compute` uses the largest.
         largest_unused = jnp.max(jnp.abs(unused))
         smallest_used = jnp.min(jnp.abs(used))
+        used_name = (
+            "`target_rank`" if num_used < max_rank(operator) else "its declared rank"
+        )
         w = eqx.error_if(
             w,
             (largest_unused > smallest_used) & (largest_unused > cutoff),
             f"lineax.{name}: the operator was declared (by its tags, or by composition "
             f"rules) to be {tag}, but one of the eigenvalues beyond the first "
-            f"{num_used} (its declared rank, or `target_rank`) is larger in magnitude "
-            "than one of those. Either a tag is incorrect, or its smallest eigenvalues "
+            f"{num_used} ({used_name}) is larger in magnitude than one of those. "
+            "Either a tag is incorrect, or its smallest eigenvalues "
             "can't be distinguished from roundoff error. In that case use a higher "
             "precision, or increase `rcond` to treat them as zero (which needs a tag "
             "that allows a lower rank, such as `lineax.MaxRankTag`, rather than "

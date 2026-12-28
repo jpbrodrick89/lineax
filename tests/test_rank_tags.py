@@ -912,8 +912,14 @@ def test_hevd_checks_semidefinite_order():
     vector = jnp.ones(3)
     psd = lx.positive_semidefinite_tag
     exact = lx.MatrixLinearOperator(matrix, (psd, lx.RankTag(2)))
-    with pytest.raises(eqx.EquinoxRuntimeError, match="larger in magnitude"):
+    match = r"first 2 \(its declared rank\) is larger in magnitude"
+    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
         lx.linear_solve(exact, vector, lx.HEVD(rcond=0.0))
+    indefinite = lx.MatrixLinearOperator(jnp.diag(jnp.array([-5.0, 1.0, 0.5])), psd)
+    solver = lx.RandomisedHEVD(target_rank=1, key=jax.random.PRNGKey(0))
+    match = r"first 1 \(`target_rank`\) is larger in magnitude"
+    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
+        lx.linear_solve(indefinite, vector, solver)
     # As the error suggests.
     at_most = lx.MatrixLinearOperator(matrix, (psd, lx.MaxRankTag(2)))
     x = lx.linear_solve(at_most, vector, lx.HEVD(rcond=1e-10)).value
