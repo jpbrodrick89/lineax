@@ -30,6 +30,7 @@ from .._norm import max_norm, two_norm
 from .._operator import AbstractLinearOperator, conj, linearise
 from .._solution import RESULTS
 from .base import AbstractLinearSolver
+from .givens import givens_rotation, rotate_vector
 from .misc import check_rank_compat, preconditioner_and_y0
 
 
@@ -547,12 +548,12 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         # rotated identically, so that `abs(rotated_beta_vec[step + 1])` becomes the
         # (cheap, exact) norm of the leftover residual.
         def apply_kth_rotation(k, row):
-            return self._rotate_vector(row, k, givens[k, 0], givens[k, 1])
+            return rotate_vector(row, k, givens[k, 0], givens[k, 1])
 
         rotated_row = lax.fori_loop(0, step, apply_kth_rotation, proj_new)
-        cs, sn = self._givens_rotation(rotated_row[step], rotated_row[step + 1])
-        triangular_row = self._rotate_vector(rotated_row, step, cs, sn)
-        rotated_beta_vec = self._rotate_vector(beta_vec, step, cs, sn)
+        cs, sn, _ = givens_rotation(rotated_row[step], rotated_row[step + 1])
+        triangular_row = rotate_vector(rotated_row, step, cs, sn)
+        rotated_beta_vec = rotate_vector(beta_vec, step, cs, sn)
         err_new = jnp.abs(rotated_beta_vec[step + 1])
 
         #
@@ -596,28 +597,6 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         with jax.numpy_dtype_promotion("standard"):
             x_normalised = (x**ω / safe_norm).ω
         return x_normalised, norm, breakdown
-
-    def _givens_rotation(self, a, b):
-        # Constructs `cs`, `sn` such that applying `_rotate_vector` at a pair of
-        # entries holding `(a, b)` zeroes out the second of the two. Safe against
-        # `a == 0`, `b == 0`, and overflow for large `|a|`/`|b|` (never squares
-        # either input, unlike the naive `r = sqrt(a**2 + b**2)`).
-        b_zero = jnp.abs(b) == 0
-        a_lt_b = jnp.abs(a) < jnp.abs(b)
-        t = -jnp.where(a_lt_b, a, b) / jnp.where(a_lt_b, b, a)
-        r = lax.rsqrt(1 + jnp.abs(t) ** 2).astype(t.dtype)
-        cs = jnp.where(b_zero, 1, jnp.where(a_lt_b, r * t, r))
-        sn = jnp.where(b_zero, 0, jnp.where(a_lt_b, r, r * t))
-        return cs, sn
-
-    def _rotate_vector(self, vec, i, cs, sn):
-        # Applies the Givens rotation `(cs, sn)` to the pair of entries `(i, i + 1)`
-        # of `vec`.
-        x1 = vec[i]
-        y1 = vec[i + 1]
-        x2 = cs.conj() * x1 - sn.conj() * y1
-        y2 = sn * x1 + cs * y1
-        return vec.at[i].set(x2).at[i + 1].set(y2)
 
     def transpose(self, state: _GMRESState, options: dict[str, Any]):
         transpose_options = {}

@@ -47,6 +47,7 @@ from .._norm import two_norm
 from .._operator import AbstractLinearOperator, conj, linearise, max_rank
 from .._solution import RESULTS
 from .base import AbstractLinearSolver
+from .givens import givens_rotation
 
 
 _LSMRState: TypeAlias = AbstractLinearOperator
@@ -247,11 +248,11 @@ class LSMR(AbstractLinearSolver[_LSMRState]):
             # At this point, beta = beta_{k+1}, alpha = alpha_{k+1}.
 
             # Construct rotation Qhat_{k,2k+1}.
-            chat, shat, alphahat = self._givens(st["alphabar"], damp)
+            chat, shat, alphahat = givens_rotation(st["alphabar"], damp, nonneg_r=True)
 
             # Use a plane rotation (Q_i) to turn B_i to R_i
             rhoold = st["rho"]
-            c, s, st["rho"] = self._givens(alphahat, st["beta"])
+            c, s, st["rho"] = givens_rotation(alphahat, st["beta"], nonneg_r=True)
             thetanew = s * st["alpha"]
             st["alphabar"] = c * st["alpha"]
 
@@ -260,8 +261,8 @@ class LSMR(AbstractLinearSolver[_LSMRState]):
             zetaold = st["zeta"]
             thetabar = st["sbar"] * st["rho"]
             rhotemp = st["cbar"] * st["rho"]
-            st["cbar"], st["sbar"], st["rhobar"] = self._givens(
-                st["cbar"] * st["rho"], thetanew
+            st["cbar"], st["sbar"], st["rhobar"] = givens_rotation(
+                st["cbar"] * st["rho"], thetanew, nonneg_r=True
             )
             st["zeta"] = st["cbar"] * st["zetabar"]
             st["zetabar"] = -st["sbar"] * st["zetabar"]
@@ -291,7 +292,9 @@ class LSMR(AbstractLinearSolver[_LSMRState]):
             # Apply rotation Qtilde_{k-1}.
             # betad = betad_{k-1} here.
             thetatildeold = st["thetatilde"]
-            ctildeold, stildeold, rhotildeold = self._givens(st["rhodold"], thetabar)
+            ctildeold, stildeold, rhotildeold = givens_rotation(
+                st["rhodold"], thetabar, nonneg_r=True
+            )
             st["thetatilde"] = stildeold * loop_state["rhobar"]
             st["rhodold"] = ctildeold * st["rhobar"]
             st["betad"] = -stildeold * st["betad"] + ctildeold * betahat
@@ -376,56 +379,6 @@ class LSMR(AbstractLinearSolver[_LSMRState]):
         result = RESULTS.where(loop_state["istop"] == 3, RESULTS.conlim, result)
 
         return loop_state["x"], result, stats
-
-    def _givens(self, a, b):
-        """Stable implementation of Givens rotation, from [1]_
-
-        finds c, s, r such that
-
-        |c  -s|[a| = |r|
-        [s   c|[b|   |0|
-
-        r = sqrt(a^2 + b^2)
-
-        Assumes a, b are real.
-
-        References
-        ----------
-        .. [1] S.-C. Choi, "Iterative Methods for Singular Linear Equations
-            and Least-Squares Problems", Dissertation,
-            http://www.stanford.edu/group/SOL/dissertations/sou-cheng-choi-thesis.pdf
-
-        """
-        assert not jnp.iscomplexobj(a)
-        assert not jnp.iscomplexobj(b)
-
-        def bzero(a, b):
-            return jnp.sign(a), jnp.zeros_like(a), jnp.abs(a)
-
-        def azero(a, b):
-            return jnp.zeros_like(b), jnp.sign(b), jnp.abs(b)
-
-        def b_gt_a(a, b):
-            tau = a / jnp.where(b == 0, 1, b)
-            s = jnp.sign(b) / jnp.sqrt(1.0 + tau**2)
-            c = s * tau
-            r = b / jnp.where(s == 0, 1, s)
-            return c, s, r
-
-        def a_ge_b(a, b):
-            tau = b / jnp.where(a == 0, 1, a)
-            c = jnp.sign(a) / jnp.sqrt(1.0 + tau**2)
-            s = c * tau
-            r = a / jnp.where(c == 0, 1, c)
-            return c, s, r
-
-        def either_zero(a, b):
-            return lax.cond(b == 0.0, bzero, azero, a, b)
-
-        def both_nonzero(a, b):
-            return lax.cond(jnp.abs(b) > jnp.abs(a), b_gt_a, a_ge_b, a, b)
-
-        return lax.cond((a == 0.0) | (b == 0.0), either_zero, both_nonzero, a, b)
 
     def transpose(self, state: _LSMRState, options: dict[str, Any]):
         del options
