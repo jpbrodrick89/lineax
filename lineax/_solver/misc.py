@@ -244,7 +244,8 @@ def check_rank_range(
             f"singular values lie above the {threshold}. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag, increase `rcond` if you intend a "
-            "low-rank approximation, or set `EQX_ON_ERROR=off` to skip this check.",
+            "low-rank approximation (derivatives with respect to the operator are then "
+            "only approximate), or set `EQX_ON_ERROR=off` to skip this check.",
         )
     return values
 
