@@ -39,6 +39,7 @@ from .base import AbstractDirectLinearSolver
 from .misc import (
     above_cutoff,
     check_rank_range,
+    check_real_or_complex,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -144,6 +145,7 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         """
 
     def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
+        check_real_or_complex(self, operator)
         del options
         if not is_hermitian(operator):
             raise ValueError(

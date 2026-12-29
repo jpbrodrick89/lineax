@@ -34,6 +34,7 @@ from .base import AbstractDirectLinearSolver
 from .misc import (
     above_cutoff,
     check_rank_range,
+    check_real_or_complex,
     pack_structures,
     PackedStructures,
     ravel_columns,
@@ -87,6 +88,7 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
         """
 
     def init(self, operator: AbstractLinearOperator, options: dict[str, Any]):
+        check_real_or_complex(self, operator)
         del options
         u, s, vt = self._svd(operator)
         r = self._kept_rank(operator)
