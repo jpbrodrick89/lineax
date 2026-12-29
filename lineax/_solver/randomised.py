@@ -300,12 +300,14 @@ randomised_init_doc = """**Arguments**:
     negative value is replaced with machine epsilon. If the operator is ill-conditioned
     but its exact rank is known, then declare that with [`lineax.RankTag`][] and pass
     machine epsilon (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond
-    this rank is then left out anyway. Avoid anything smaller, such as `0`, as this may
-    use values that are only roundoff error. If `rcond` treats values as zero that are
-    not just roundoff error, then the solution is that of a low-rank approximation of
-    the operator. Derivatives with respect to the operator are then approximate, with a
-    relative error of up to about the ratio of the largest value left out to the
-    smallest one kept.
+    this rank is then left out of the solution. (Derivatives with respect to the
+    operator may still be inaccurate.) Only do this if you are certain of the rank, and
+    avoid anything smaller, such as `0`, as this may otherwise use values that are only
+    roundoff error. If `rcond` treats values as zero that are not just roundoff error,
+    then the solution is that of a low-rank approximation of the operator. Derivatives
+    with respect to the operator are then approximate: the gradient with respect to its
+    matrix has a relative error of up to about the ratio of the largest value left out
+    to the smallest one kept, but individual entries can have a larger one.
 - `target_rank`: if this is less than the declared rank of the operator (its
     [`lineax.max_rank`][]), then this solves with an approximation of the operator of
     this rank, as described in [`lineax.AbstractSketchingSolver`][]. Then the declared

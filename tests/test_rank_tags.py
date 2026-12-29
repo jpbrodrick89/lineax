@@ -976,7 +976,7 @@ def test_small_rcond_declared_rank(solver_type, tags, traced):
 def test_small_rcond_checks_semidefinite():
     psd = (lx.positive_semidefinite_tag, lx.MaxRankTag(2))
     operator = lx.MatrixLinearOperator(jnp.diag(jnp.array([-5.0, 0.0, 0.0, 1.0])), psd)
-    with pytest.raises(eqx.EquinoxRuntimeError, match="be positive semidefinite"):
+    with pytest.raises(eqx.EquinoxRuntimeError, match="include negative ones"):
         lx.linear_solve(operator, jnp.ones(4), lx.HEVD(rcond=0.0))
 
 
@@ -1004,6 +1004,22 @@ def _rank_deficient(solver_type, tags=()):
     # pair and the Nyquist term leaves rank 1 + 2 = 3.
     op = _circulant_with_spectrum([3.0, 2.0, 0.0, 0.0])
     return op, lx.TaggedLinearOperator(op, tags)
+
+
+@pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))
+def test_diagonal_circulant_small_rcond(solver_type):
+    # These do not truncate, so a value above `rcond` would be used, even if it is below
+    # the default cutoff.
+    if solver_type is lx.Diagonal:
+        operator = lx.DiagonalLinearOperator(jnp.array([1.0, 1.0, 1e-15]))
+    else:
+        operator = _circulant_with_spectrum([1.0, 1.0, 1e-15])
+    max_rank = operator.in_size() - 1
+    tagged = lx.TaggedLinearOperator(operator, lx.MaxRankTag(max_rank))
+    vector = jnp.ones(operator.in_size())
+    lx.linear_solve(tagged, vector, solver_type())
+    with pytest.raises(eqx.EquinoxRuntimeError, match=f"at most {max_rank}"):
+        lx.linear_solve(tagged, vector, solver_type(rcond=1e-16))
 
 
 @pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))

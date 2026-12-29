@@ -212,11 +212,14 @@ SVD.__init__.__doc__ = """**Arguments**:
     replaced with machine epsilon. If the operator is ill-conditioned but its exact rank
     is known, then declare that with [`lineax.RankTag`][] and pass machine epsilon
     (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond this rank is then
-    left out anyway. Avoid anything smaller, such as `0`, as this may use values that
-    are only roundoff error. If `rcond` treats values as zero that are not just roundoff
-    error, then the solution is that of a low-rank approximation of the operator.
-    Derivatives with respect to the operator are then approximate, with a relative error
-    of up to about the ratio of the largest value left out to the smallest one kept.
+    left out of the solution. (Derivatives with respect to the operator may still be
+    inaccurate.) Only do this if you are certain of the rank, and avoid anything
+    smaller, such as `0`, as this may otherwise use values that are only roundoff error.
+    If `rcond` treats values as zero that are not just roundoff error, then the solution
+    is that of a low-rank approximation of the operator. Derivatives with respect to the
+    operator are then approximate: the gradient with respect to its matrix has a
+    relative error of up to about the ratio of the largest value left out to the
+    smallest one kept, but individual entries can have a larger one.
 """
 
 

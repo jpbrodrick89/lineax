@@ -226,8 +226,8 @@ def check_rank_range(
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond` (e.g. a composition of individually "
             "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond` "
-            "(to no less than machine epsilon, `jnp.finfo(dtype).eps`), or set "
-            "`EQX_ON_ERROR=off` to skip this check.",
+            "if you are certain of the rank (to no less than machine epsilon, "
+            "`jnp.finfo(dtype).eps`), or set `EQX_ON_ERROR=off` to skip this check.",
         )
     if hi < size:
         if kept_rank is None:
