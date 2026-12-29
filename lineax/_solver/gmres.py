@@ -522,7 +522,8 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         subdiag = jnp.where(subdiag == 0, 1, subdiag)
         entry = -jnp.dot(null, col, precision=lax.Precision.HIGHEST) / subdiag
         scale = lax.rsqrt(1 + jnp.abs(entry) ** 2)
-        return null.at[step + 1].set(entry) * scale, err * scale
+        null = null.at[step + 1].set(entry) * scale.astype(null.dtype)
+        return null, err * scale
 
     def _normalise(
         self, x: PyTree[Array], eps: Float[ArrayLike, ""] | None
