@@ -297,11 +297,11 @@ randomised_init_doc = """**Arguments**:
     (about 0.02 for `N = 100000`), so consider passing a smaller value for those. On the
     other hand, pass a larger value if rounding errors in the matrix-vector products are
     larger than that, e.g. because they subtract large numbers that nearly cancel. A
-    negative value is replaced with machine epsilon. If the exact rank `r` of the
-    operator is declared (with [`lineax.RankTag`][]), then pass `0` to always use the
-    `r` largest, however small. The others are then assumed to be roundoff error, and
-    are not checked. Don't do this with only an upper bound on the rank, as any roundoff
-    error within it is then used.
+    negative value is replaced with machine epsilon. If the operator is ill-conditioned
+    but its exact rank is known, then declare that with [`lineax.RankTag`][] and pass
+    machine epsilon (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond
+    this rank is then left out anyway. Avoid anything smaller, such as `0`, as this may
+    use values that are only roundoff error.
 - `target_rank`: if this is less than the declared rank of the operator (its
     [`lineax.max_rank`][]), then this solves with an approximation of the operator of
     this rank, as described in [`lineax.AbstractSketchingSolver`][]. Then the declared

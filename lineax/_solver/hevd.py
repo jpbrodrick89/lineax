@@ -44,6 +44,7 @@ from .misc import (
     PackedStructures,
     ravel_columns,
     ravel_vector,
+    resolve_discard_rcond,
     unravel_solution,
 )
 from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
@@ -80,13 +81,17 @@ def _check_semidefinite(
     name = type(solver).__name__
     m = operator.in_size()
     rcond = resolve_rcond(solver.rcond, m, m, w.dtype)
-    cutoff = rcond * jnp.max(jnp.abs(w))
+    largest = jnp.max(jnp.abs(w))
+    cutoff = rcond * largest
+    unused_cutoff = resolve_discard_rcond(rcond, m, m, w.dtype) * largest
     used, unused = w[:num_used], w[num_used:]
     # As for the rank (see `check_rank_range`), those left out must be negligible,
-    # except with a smaller `target_rank` or `rcond=0`.
-    check_unused = (num_used == max_rank(operator)) & (rcond > 0)
-    any_negative = jnp.any(used < -cutoff) | (check_unused & jnp.any(unused < -cutoff))
-    any_positive = jnp.any(used > cutoff) | (check_unused & jnp.any(unused > cutoff))
+    # except with a smaller `target_rank`.
+    any_negative = jnp.any(used < -cutoff)
+    any_positive = jnp.any(used > cutoff)
+    if num_used == max_rank(operator):
+        any_negative = any_negative | jnp.any(unused < -unused_cutoff)
+        any_positive = any_positive | jnp.any(unused > unused_cutoff)
     if is_positive_semidefinite(operator):
         wrong, tag, found = any_negative, "positive semidefinite", "negative ones"
     elif is_negative_semidefinite(operator):
@@ -284,11 +289,11 @@ HEVD.__init__.__doc__ = """**Arguments**:
     (currently 2) of `eps * N`, where `eps` is machine epsilon and `(N, N)` is the shape
     of the operator. This is not small for large operators in single precision (about
     0.02 for `N = 100000`), so consider passing a smaller value for those. A negative
-    value is replaced with machine epsilon. If the exact rank `r` of the operator is
-    declared (with [`lineax.RankTag`][]), then pass `0` to always use the `r` largest,
-    however small. The others are then assumed to be roundoff error, and are not
-    checked. Don't do this with only an upper bound on the rank, as any roundoff error
-    within it is then used.
+    value is replaced with machine epsilon. If the operator is ill-conditioned but its
+    exact rank is known, then declare that with [`lineax.RankTag`][] and pass machine
+    epsilon (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond this rank
+    is then left out anyway. Avoid anything smaller, such as `0`, as this may use values
+    that are only roundoff error.
 """
 
 

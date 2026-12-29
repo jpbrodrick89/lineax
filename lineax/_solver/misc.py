@@ -177,6 +177,14 @@ def above_cutoff(magnitudes: Array, cutoff: Array) -> Array:
     return jnp.invert(magnitudes <= cutoff)
 
 
+def resolve_discard_rcond(rcond, n, m, dtype):
+    """The relative cutoff for values that a solver leaves out, because of a declared
+    rank. These may be roundoff error, however small the `rcond` that decides which
+    values to keep, so this is at least the default.
+    """
+    return jnp.maximum(rcond, resolve_rcond(None, n, m, dtype))
+
+
 def check_rank_range(
     solver: "AbstractHEVD | AbstractSVD | Circulant | Diagonal",
     operator: AbstractLinearOperator,
@@ -193,10 +201,9 @@ def check_rank_range(
     only up to it: if the operator has rank at least `lo > kept_rank`, then the
     `kept_rank` values that a sketch keeps all lie above the cutoff (almost surely).
 
-    With `rcond=0`, no value is negligible because of its size, so there is no tolerance
-    with which to judge those that `solver` leaves out. So the upper bound is not
-    checked then either, unless `kept_rank` is `None`, for a solver that does not
-    truncate.
+    If `kept_rank` is `None` then `solver` does not truncate, so roundoff error in the
+    values beyond the declared rank is not left out. So these must be below its own
+    cutoff, rather than that of `resolve_discard_rcond`.
     """
     (size,) = values.shape
     lo, hi = rank_range(operator)
@@ -206,14 +213,9 @@ def check_rank_range(
         return values
     name = type(solver).__name__
     magnitudes = jnp.abs(values)
-    rcond = resolve_rcond(
-        solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
-    )
+    n, m, dtype = operator.in_size(), operator.out_size(), magnitudes.dtype
+    rcond = resolve_rcond(solver.rcond, n, m, dtype)
     cutoff = rcond * jnp.max(magnitudes)
-    if lo == kept_rank:
-        hint = "use `rcond=0` if you are certain of the rank, "
-    else:
-        hint = ""
     if lo > 0:
         values = eqx.error_if(
             values,
@@ -223,24 +225,26 @@ def check_rank_range(
             "its singular values lie above the rcond threshold. Either the rank claim "
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond` (e.g. a composition of individually "
-            "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond`, "
-            f"{hint}or set `EQX_ON_ERROR=off` to skip this check.",
+            "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond` "
+            "(to no less than machine epsilon, `jnp.finfo(dtype).eps`), or set "
+            "`EQX_ON_ERROR=off` to skip this check.",
         )
     if hi < size:
-        too_many = jnp.sum(magnitudes > cutoff) > hi
-        if kept_rank is not None:
-            # If `rcond` is a constant zero then XLA removes the check altogether.
-            too_many = too_many & (rcond > 0)
+        if kept_rank is None:
+            threshold = "rcond threshold"
+        else:
+            threshold = "rcond threshold (or the default one, if that is larger)"
+            rcond = resolve_discard_rcond(rcond, n, m, dtype)
+            cutoff = rcond * jnp.max(magnitudes)
         values = eqx.error_if(
             values,
-            too_many,
+            jnp.sum(magnitudes > cutoff) > hi,
             f"lineax.{name}: the operator was declared (by its rank tags, or by "
             f"composition rules) to have rank at most {hi}, but more than {hi} of its "
-            "singular values lie above the rcond threshold. Truncating to the declared "
+            f"singular values lie above the {threshold}. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag, increase `rcond` if you intend a "
-            f"low-rank approximation, {hint}or set `EQX_ON_ERROR=off` to skip this "
-            "check.",
+            "low-rank approximation, or set `EQX_ON_ERROR=off` to skip this check.",
         )
     return values
 
