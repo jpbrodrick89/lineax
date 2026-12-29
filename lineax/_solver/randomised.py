@@ -304,8 +304,8 @@ randomised_init_doc = """**Arguments**:
     use values that are only roundoff error. If `rcond` treats values as zero that are
     not just roundoff error, then the solution is that of a low-rank approximation of
     the operator. Derivatives with respect to the operator are then approximate, with a
-    relative error of about the ratio of the largest value left out to the smallest one
-    kept.
+    relative error of up to about the ratio of the largest value left out to the
+    smallest one kept.
 - `target_rank`: if this is less than the declared rank of the operator (its
     [`lineax.max_rank`][]), then this solves with an approximation of the operator of
     this rank, as described in [`lineax.AbstractSketchingSolver`][]. Then the declared

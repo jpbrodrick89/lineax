@@ -216,7 +216,7 @@ SVD.__init__.__doc__ = """**Arguments**:
     are only roundoff error. If `rcond` treats values as zero that are not just roundoff
     error, then the solution is that of a low-rank approximation of the operator.
     Derivatives with respect to the operator are then approximate, with a relative error
-    of about the ratio of the largest value left out to the smallest one kept.
+    of up to about the ratio of the largest value left out to the smallest one kept.
 """
 
 
