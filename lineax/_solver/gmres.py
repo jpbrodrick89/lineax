@@ -104,7 +104,9 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
     #    `max_iterations=2` times, but its loop condition
     #    `steps < (max_iterations - 1)` is already false after the first pass, so no
     #    reorthogonalisation ever happens.)
-    # 7. We add better safety checks for breakdown, and a safety check for stagnation
+    # 7. We estimate the residual after every Arnoldi step, so that a restart cycle can
+    #    stop early. (JAX only does so with `solve_method="incremental"`.)
+    # 8. We add better safety checks for breakdown, and a safety check for stagnation
     #    of the iterates even when we don't explicitly get breakdown.
     #
     def compute(
@@ -149,8 +151,27 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             else:
                 return True
 
+        def inner_rtol(r, max_rtol):
+            # The relative reduction in the *preconditioned* residual after which a
+            # restart cycle may exit early.
+            #
+            # Arnoldi only sees the preconditioned residual, but `not_converged` checks
+            # the original one. So we ask for the relative reduction that the original
+            # residual still needs. This is capped by `max_rtol`, which is tightened
+            # each time a cycle exits early without the solve having converged. (With a
+            # fixed absolute tolerance, a cycle could instead exit without taking any
+            # steps, and then so would every later one.) As in SciPy.
+            if has_scale:
+                r_norm = self.norm(r)
+                safe_r_norm = jnp.where(r_norm > 0, r_norm, 1)
+                ratio = jnp.where(r_norm > 0, b_scale / safe_r_norm, 1)  # pyright: ignore
+                return jnp.minimum(max_rtol, ratio)
+            else:
+                # No tolerance, so never exit early.
+                return -jnp.inf
+
         def cond_fun(carry):
-            y, r, _, deferred_breakdown, diff, _, step, stagnation_counter = carry
+            y, r, _, deferred_breakdown, diff, _, step, stagnation_counter, _ = carry
             # NOTE: we defer ending due to breakdown by one loop! This is nonstandard,
             # but lets us use a cauchy-like condition in the convergence criteria.
             # If we do not defer breakdown, breakdown may detect convergence when
@@ -168,9 +189,32 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
 
         def body_fun(carry):
             # `breakdown` -> `deferred_breakdown` and `deferred_breakdown` -> `_`
-            y, r, deferred_breakdown, _, diff, r_min, step, stagnation_counter = carry
-            y_new, r_new, breakdown, diff_new = self._gmres_compute(
-                operator, vector, y, r, restart, preconditioner, step == 0
+            (
+                y,
+                r,
+                deferred_breakdown,
+                _,
+                diff,
+                r_min,
+                step,
+                stagnation_counter,
+                max_rtol,
+            ) = carry
+            y_new, r_new, breakdown, diff_new, early_exit = self._gmres_compute(
+                operator,
+                vector,
+                y,
+                r,
+                restart,
+                preconditioner,
+                step == 0,
+                inner_rtol(r, max_rtol),
+            )
+            # Constants copied from SciPy.
+            max_rtol = jnp.where(
+                early_exit,
+                jnp.maximum(jnp.finfo(max_rtol.dtype).eps, 0.25 * max_rtol),
+                jnp.minimum(1, 1.5 * max_rtol),
             )
 
             #
@@ -196,6 +240,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 r_min,
                 step + 1,
                 stagnation_counter,
+                max_rtol,
             )
 
         # Initialise the residual r0 to the dummy value of all 0s. This means
@@ -211,6 +256,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             jnp.inf,  # r_min
             0,  # steps
             jnp.array(0),  # stagnation counter
+            jnp.ones_like(self.norm(r0)),  # max_rtol
         )
         (
             solution,
@@ -221,6 +267,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             _,
             num_steps,
             stagnation_counter,
+            _,  # max_rtol
         ) = lax.while_loop(cond_fun, body_fun, init_carry)
 
         max_steps_reached = num_steps == max_steps
@@ -263,7 +310,7 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
         return solution, result, stats
 
     def _gmres_compute(
-        self, operator, vector, y, r, restart, preconditioner, first_pass
+        self, operator, vector, y, r, restart, preconditioner, first_pass, rtol
     ):
         #
         # internal function for computing the bulk of the gmres. We seperate this out
@@ -287,18 +334,24 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 lambda x: jnp.pad(x[..., None], ((0, 0),) * x.ndim + ((0, restart),)),
                 r_normalised,
             )
+            # Rows are filled in one at a time. If we stop early then the remaining rows
+            # are left as they are here, for which the least-squares problem below has
+            # solution zero. (Hence `k=1`.)
             coeff_mat_init = jnp.eye(
                 restart,
                 restart + 1,
+                k=1,
                 dtype=jnp.result_type(*jtu.tree_leaves(r_normalised)),
             )
+            null_init = jnp.zeros(restart + 1, coeff_mat_init.dtype).at[0].set(1)
+            ptol = rtol * r_norm
 
             def cond_fun(carry):
-                _, _, breakdown, step = carry
-                return (step < restart) & jnp.invert(breakdown)
+                _, _, _, err, breakdown, step = carry
+                return (step < restart) & jnp.invert(breakdown) & (err > ptol)
 
             def body_fun(carry):
-                basis, coeff_mat, breakdown, step = carry
+                basis, coeff_mat, null, err, breakdown, step = carry
                 basis_new, coeff_mat_new, breakdown = self._arnoldi_gram_schmidt(
                     operator,
                     preconditioner,
@@ -309,14 +362,24 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                     vector,
                     breakdown,
                 )
-                return basis_new, coeff_mat_new, breakdown, step + 1
+                null, err = self._update_residual(
+                    null, err, coeff_mat_new[step, :], step
+                )
+                return basis_new, coeff_mat_new, null, err, breakdown, step + 1
 
             def buffers(carry):
-                basis, coeff_mat, _, _ = carry
+                basis, coeff_mat, *_ = carry
                 return basis, coeff_mat
 
-            init_carry = (basis_init, coeff_mat_init, initial_breakdown, 0)
-            basis, coeff_mat, breakdown, steps = eqxi.while_loop(
+            init_carry = (
+                basis_init,
+                coeff_mat_init,
+                null_init,
+                r_norm,
+                initial_breakdown,
+                0,
+            )
+            basis, coeff_mat, _, err, breakdown, _ = eqxi.while_loop(
                 cond_fun, body_fun, init_carry, kind="lax", buffers=buffers
             )
             beta_vec = jnp.concatenate(
@@ -337,16 +400,18 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
                 basis,
             )
             y_new = (y**ω + diff**ω).ω
-            return y_new, diff, breakdown
+            return y_new, diff, breakdown, err <= ptol
 
         def first_gmres(y):
-            return y, ω(y).call(lambda x: jnp.full_like(x, jnp.inf)).ω, False
+            return y, ω(y).call(lambda x: jnp.full_like(x, jnp.inf)).ω, False, False
 
         first_pass = eqxi.unvmap_any(first_pass)
-        y_new, diff, breakdown = lax.cond(first_pass, first_gmres, main_gmres, y)
+        y_new, diff, breakdown, early_exit = lax.cond(
+            first_pass, first_gmres, main_gmres, y
+        )
         r_new = (vector**ω - operator.mv(y_new) ** ω).ω
 
-        return y_new, r_new, breakdown, diff
+        return y_new, r_new, breakdown, diff, early_exit
 
     def _arnoldi_gram_schmidt(
         self,
@@ -442,6 +507,22 @@ class GMRES(AbstractLinearSolver[_GMRESState]):
             proj_new, pred=jnp.invert(initial_breakdown)
         )
         return basis_new, coeff_mat_new, breakdown
+
+    def _update_residual(self, null, err, col, step):
+        # Updates the norm `err` of the residual of the least-squares problem (which is
+        # the preconditioned residual) after adding `col` to the Hessenberg matrix `H`.
+        #
+        # `H` has one more row than column, so there is a unique (up to sign) unit
+        # vector `null` with `null @ H == 0`. The residual is the component of the
+        # right-hand side `r_norm * e_0` along it, with norm `r_norm * abs(null[0])`.
+        # `col` is zero after `step + 1`, so `null` only needs one new entry, and then
+        # rescaling to unit norm. `err` is rescaled in the same way.
+        subdiag = col[step + 1]
+        # If this is zero then we have a breakdown, and stop regardless of `err`.
+        subdiag = jnp.where(subdiag == 0, 1, subdiag)
+        entry = -jnp.dot(null, col, precision=lax.Precision.HIGHEST) / subdiag
+        scale = lax.rsqrt(1 + jnp.abs(entry) ** 2)
+        return null.at[step + 1].set(entry) * scale, err * scale
 
     def _normalise(
         self, x: PyTree[Array], eps: Float[ArrayLike, ""] | None
