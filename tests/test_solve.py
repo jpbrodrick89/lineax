@@ -1247,3 +1247,37 @@ def test_qr_batched(shape, dtype, getkey):
         jaxpr = str(jax.make_jaxpr(lambda x: fn(state, x))(vectors[0]))
         assert "ormqr" in jaxpr
         assert re.search(rf"\[7,(2,)?{max(m, n)},{min(m, n)}\]", jaxpr) is None
+
+
+@pytest.mark.parametrize("solver_cls", (lx.CG, lx.BiCGStab))
+@pytest.mark.parametrize("scale", (1e-10, 1e-8, 1e10))
+def test_iterative_single_precision_scaling(solver_cls, scale):
+    # The inner products scale like up to `scale**4`, and must not over/underflow.
+    n = 20
+    q, _ = jnp.linalg.qr(jr.normal(jr.key(0), (n, n), dtype=jnp.float32))
+    diag = jnp.diag(jnp.logspace(0, -2, n, dtype=jnp.float32))
+    matrix = scale * (q @ diag @ q.T)
+    true_x = jr.normal(jr.key(1), (n,), dtype=jnp.float32)
+    operator = lx.MatrixLinearOperator(matrix, lx.positive_semidefinite_tag)
+    sol = lx.linear_solve(operator, matrix @ true_x, solver_cls(rtol=1e-4, atol=0.0))
+    assert tree_allclose(sol.value, true_x, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("solver_cls", (lx.CG, lx.BiCGStab))
+@pytest.mark.parametrize(
+    "matrix_scale, y0_scale, vector_scale", ((1e-10, 1e10, 1), (1, 1, 1e-30))
+)
+def test_iterative_single_precision_scaling_y0(
+    solver_cls, matrix_scale, y0_scale, vector_scale
+):
+    # The scaling should be by the size of the initial residual. That of `vector` or
+    # `y0` may be very different.
+    diag = matrix_scale * jnp.linspace(1, 3, 10, dtype=jnp.float32)
+    operator = lx.TaggedLinearOperator(
+        lx.DiagonalLinearOperator(diag), lx.positive_semidefinite_tag
+    )
+    vector = jnp.full(10, vector_scale, dtype=jnp.float32)
+    y0 = jnp.full(10, y0_scale, dtype=jnp.float32)
+    solver = solver_cls(rtol=1e-4, atol=1e-4)
+    sol = lx.linear_solve(operator, vector, solver, options={"y0": y0})
+    assert jnp.max(jnp.abs(diag * sol.value - vector)) <= 2e-4

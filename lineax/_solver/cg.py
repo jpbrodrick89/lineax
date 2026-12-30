@@ -33,7 +33,12 @@ from .._operator import (
 )
 from .._solution import RESULTS
 from .base import AbstractLinearSolver
-from .misc import check_rank_compat, preconditioner_and_y0
+from .misc import (
+    check_rank_compat,
+    preconditioner_and_y0,
+    residual_scale,
+    tree_scale,
+)
 from .normal import Normal
 
 
@@ -136,10 +141,11 @@ class CG(AbstractLinearSolver[_CGState]):
         if has_scale:
             b_scale = self.atol + self.rtol * self.norm(vector)
 
-        def not_converged(r, diff, y):
+        def not_converged(r, diff, y, r_scale):
             # The primary tolerance check.
             # Given Ay=b, then we have to be doing better than `scale` in both
             # the `y` and the `b` spaces.
+            # Note that `r` has been multiplied by `r_scale`.
             if has_scale:
                 # Standard relative-residual stopping rule: ‖r‖ ≤ atol + rtol·‖b‖
                 # (and likewise for the increment in the `y` space). Note this uses
@@ -148,7 +154,7 @@ class CG(AbstractLinearSolver[_CGState]):
                 # round-off floor of large components exceeds the absolute tolerance
                 # demanded of small ones, yielding spurious non-convergence.
                 y_scale = self.atol + self.rtol * self.norm(y)
-                b_unconverged = self.norm(r) > b_scale  # pyright: ignore
+                b_unconverged = self.norm(r) > r_scale * b_scale  # pyright: ignore
                 y_unconverged = self.norm(diff) > y_scale
                 return b_unconverged | y_unconverged
             else:
@@ -165,11 +171,14 @@ class CG(AbstractLinearSolver[_CGState]):
         # from it (on its first iteration, this is the initialisation). `operator.mv`
         # is compiled twice, with no `lax.cond`.
 
+        # Residuals and search directions are all multiplied by `r_scale`, to avoid
+        # overflow and underflow. (But `y` and `diff` are not.)
+
         def cond_fun(value):
-            diff, y, r, _, gamma, step, _, _, start = value
+            diff, y, r, _, gamma, step, _, _, start, r_scale = value
             out = gamma > 0
             out = out & (step < max_steps)
-            out = out & not_converged(r, diff, y)
+            out = out & not_converged(r, diff, y, r_scale)
             if self.stabilise_every is not None:
                 # Return to the outer loop every `stabilise_every` steps (but not
                 # straight away), to recompute the residual the "expensive" way, so as
@@ -179,7 +188,7 @@ class CG(AbstractLinearSolver[_CGState]):
             return out
 
         def body_fun(value):
-            _, y, r, p, gamma, step, _, _, start = value
+            _, y, r, p, gamma, step, _, _, start, r_scale = value
             mat_p = operator.mv(p)
             inner_prod = tree_dot(mat_p, p)
             alpha = gamma / inner_prod
@@ -194,7 +203,7 @@ class CG(AbstractLinearSolver[_CGState]):
                 alpha,
                 jnp.nan,  # pyright: ignore
             )
-            diff = (alpha * p**ω).ω
+            diff = tree_scale(1 / r_scale, (alpha * p**ω).ω)
             y = (y**ω + diff**ω).ω
             step = step + 1
             r = (r**ω - alpha * mat_p**ω).ω
@@ -207,20 +216,22 @@ class CG(AbstractLinearSolver[_CGState]):
             # last update from the true residual.
             p_prev = p
             p = (z**ω + beta * p**ω).ω
-            return diff, y, r, p, gamma, step, p_prev, gamma_prev, start
+            return diff, y, r, p, gamma, step, p_prev, gamma_prev, start, r_scale
 
         def outer_cond(value):
             *_, stop = value
             return jnp.invert(stop)
 
         def outer_body(value):
-            diff, y, _, r_updated, _, p_prev, gamma_prev, step, _ = value
+            diff, y, _, r_updated, _, p_prev, gamma_prev, step, r_scale, _ = value
             r = (vector**ω - operator.mv(y) ** ω).ω
+            r_scale = jnp.where(step == 0, residual_scale(r), r_scale)
+            r = tree_scale(r_scale, r)
             z = preconditioner.mv(r)
             gamma = tree_dot(z, r)
             # As in `cond_fun`, stop if `gamma > 0` fails: this includes `gamma = 0`, an
             # exact solution, and a non-finite `gamma`.
-            converged = jnp.invert(not_converged(r, diff, y))
+            converged = jnp.invert(not_converged(r, diff, y, r_scale))
             stop = converged | jnp.invert(gamma > 0) | (step >= max_steps)
             # After a scheduled stabilisation, continue the recurrence from the true
             # residual, unless it has drifted far from the updated one: continuing can
@@ -232,14 +243,25 @@ class CG(AbstractLinearSolver[_CGState]):
             else:
                 scheduled = (step > 0) & (step % self.stabilise_every == 0)
                 drift = two_norm((r**ω - r_updated**ω).ω)
-                claimed = jnp.invert(not_converged(r_updated, diff, y))
+                claimed = jnp.invert(not_converged(r_updated, diff, y, r_scale))
                 continue_recurrence = (
                     scheduled & jnp.invert(claimed) & (drift <= 0.25 * two_norm(r))
                 )
             beta = jnp.where(continue_recurrence, gamma / gamma_prev, 0)
             p = (z**ω + beta * p_prev**ω).ω
-            initial_value = (diff, y, r, p, gamma, step, p_prev, gamma_prev, step)
-            diff, y, r_updated, _, _, step, p_prev, gamma_prev, _ = lax.while_loop(
+            initial_value = (
+                diff,
+                y,
+                r,
+                p,
+                gamma,
+                step,
+                p_prev,
+                gamma_prev,
+                step,
+                r_scale,
+            )
+            diff, y, r_updated, _, _, step, p_prev, gamma_prev, _, _ = lax.while_loop(
                 cond_fun, body_fun, initial_value
             )
             # If `stop`, then `cond_fun` is already false, so the returned `r` is the
@@ -253,6 +275,7 @@ class CG(AbstractLinearSolver[_CGState]):
                 p_prev,
                 gamma_prev,
                 step,
+                r_scale,
                 stop,
             )
 
@@ -266,19 +289,20 @@ class CG(AbstractLinearSolver[_CGState]):
             zeros,  # p_prev: zero, so that the first outer iteration takes `p = z`
             jnp.array(1.0),  # gamma_prev
             0,  # step
+            jnp.ones_like(max_norm(vector)),  # r_scale
             jnp.array(False),  # stop
         )
-        diff, solution, residual, _, gamma, _, _, num_steps, _ = lax.while_loop(
-            outer_cond, outer_body, initial_value
+        diff, solution, residual, _, gamma, _, _, num_steps, r_scale, _ = (
+            lax.while_loop(outer_cond, outer_body, initial_value)
         )
 
         max_steps_reached = num_steps == max_steps
         stopped_early = jnp.array(False)
         if has_scale:
-            converged = jnp.invert(not_converged(residual, diff, solution))
+            converged = jnp.invert(not_converged(residual, diff, solution, r_scale))
             # Zero gamma stops the recurrence; there is no next update to
             # confirm convergence in solution space. Still check the residual.
-            exact = (gamma == 0) & (self.norm(residual) <= b_scale)  # pyright: ignore
+            exact = (gamma == 0) & (self.norm(residual) <= r_scale * b_scale)  # pyright: ignore
             converged = converged | exact
             max_steps_reached = max_steps_reached & jnp.invert(converged)
             # Stopped early without converging: `gamma <= 0`, which (for a positive

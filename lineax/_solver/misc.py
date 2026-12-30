@@ -26,6 +26,7 @@ import numpy as np
 from jaxtyping import Array, PyTree, Shaped
 
 from .._misc import resolve_rcond, strip_weak_dtype, structure_equal
+from .._norm import max_norm
 from .._operator import (
     AbstractLinearOperator,
     IdentityLinearOperator,
@@ -75,6 +76,26 @@ def preconditioner_and_y0(
                 "`y0` must have the same structure, shape, and dtype as `vector`"
             )
     return preconditioner, y0
+
+
+def residual_scale(r: PyTree[Array]) -> Array:
+    """A power of two that brings the largest entry of `r` to about one.
+
+    CG and BiCGStab run their recurrences on `scale * r`, as otherwise their inner
+    products can overflow or underflow, especially in single precision. (As
+    `jax.scipy.sparse.linalg.cg` also does.) As this is a power of two, then it does not
+    introduce any rounding error.
+    """
+    size = max_norm(r)
+    _, exponent = jnp.frexp(size)
+    exponent = jnp.where((size > 0) & jnp.isfinite(size), exponent, 0)
+    # Both `scale` and `1 / scale` must be representable.
+    limit = min(jnp.finfo(x.dtype).maxexp for x in jtu.tree_leaves(r)) - 3
+    return jnp.ldexp(jnp.ones_like(size), -jnp.clip(exponent, -limit, limit))
+
+
+def tree_scale(scale: Array, tree: PyTree[Array]) -> PyTree[Array]:
+    return jtu.tree_map(lambda x: scale.astype(x.dtype) * x, tree)
 
 
 def without_y0(options: dict[str, Any]) -> dict[str, Any]:
