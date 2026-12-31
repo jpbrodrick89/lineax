@@ -15,6 +15,7 @@
 from typing import Any, TypeVar
 
 import equinox.internal as eqxi
+import jax
 import jax.numpy as jnp
 from jaxtyping import Array, PyTree
 
@@ -22,16 +23,26 @@ from .._operator import (
     AbstractLinearOperator,
     conj,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     materialise,
     TaggedLinearOperator,
 )
 from .._solution import RESULTS
 from .._tags import positive_semidefinite_tag
 from .base import AbstractDirectLinearSolver, AbstractLinearSolver
-from .misc import without_y0
+from .misc import check_rank_compat, check_real_or_complex, without_y0
+from .randomised import AbstractSketchingSolver
 
 
 _InnerSolverState = TypeVar("_InnerSolverState")
+
+
+def _real_size(structure: PyTree[jax.ShapeDtypeStruct]) -> int:
+    return sum(
+        x.size * (2 if jnp.issubdtype(x.dtype, jnp.complexfloating) else 1)
+        for x in jax.tree.leaves(structure)
+    )
 
 
 def _normal_preconditioner(options: dict[str, Any], tall: bool) -> dict[str, Any]:
@@ -128,13 +139,27 @@ class Normal(
     inner_solver: AbstractLinearSolver[_InnerSolverState]
 
     def init(self, operator, options):
-        tall = operator.out_size() >= operator.in_size()
+        check_rank_compat(self, operator)
+        # Compare real dimensions, of which each complex number has two, as this matters
+        # if only one of the input and output is complex. E.g. a real FFT is tall. The
+        # Gram operator acts on the input (if tall) or the output. If all of this is
+        # real then this gives the correct solution, even if the other one is complex.
+        tall = _real_size(operator.out_structure()) >= _real_size(
+            operator.in_structure()
+        )
+        gram_structure = operator.in_structure() if tall else operator.out_structure()
+        if any(
+            jnp.issubdtype(x.dtype, jnp.complexfloating)
+            for x in jax.tree.leaves(gram_structure)
+        ):
+            check_real_or_complex(self, operator)
         # Direct solvers materialise the operator; materialise first to avoid
         # computing (op^H @ op).as_matrix() twice via the two branches.
-        # For iterative solvers we only linearise to avoid eager materialisation.
+        # For iterative and randomised solvers we only linearise to avoid eager
+        # materialisation.
         lin_op = (
             materialise(operator)
-            if _is_direct(self.inner_solver)
+            if _materialise_first(self.inner_solver)
             else linearise(operator)
         )
         if tall:
@@ -176,11 +201,11 @@ class Normal(
         options: dict[str, Any],
     ):
         inner_state, tall, operator_conj_transpose, inner_options = state
-        inner_state_conj, inner_options = self.inner_solver.conj(
+        inner_state_transpose, inner_options = self.inner_solver.transpose(
             inner_state, inner_options
         )
         state_transpose = (
-            inner_state_conj,
+            inner_state_transpose,
             eqxi.Static(not tall.value),
             operator_conj_transpose.transpose(),
             inner_options,
@@ -223,7 +248,12 @@ class Normal(
                 f"got {type(self.inner_solver).__name__}. "
                 f"Use a direct solver such as `lx.Cholesky()`."
             )
-        inner_state, _, _, inner_options = state
+        inner_state, _, conj_transpose, inner_options = state
+        if maps_real_to_complex(conj_transpose) or maps_complex_to_real(conj_transpose):
+            raise ValueError(
+                "`Normal.slogdet` may only be used with operators for which the inputs "
+                "and outputs are either all real or all complex."
+            )
         # log|det(A^H A)| = 2 * log|det(A)| for tall A (m >= n)
         # log|det(A A^H)| = 2 * log|det(A)| for wide A (m < n)
         # so log|det(A)| = 0.5 * log|det(normal_operator)|
@@ -234,6 +264,10 @@ class Normal(
         # for a complex operator, unlike the always-real `lad`.
         sign = jnp.array(jnp.nan, dtype=inner_sign.dtype)
         return sign, lad
+
+    def slogdet_jvp(self, operator, t_operator, state, options):
+        del operator, t_operator, state, options
+        return None
 
 
 Normal.__init__.__doc__ = """**Arguments:**
@@ -248,11 +282,22 @@ def _is_direct(solver: AbstractLinearSolver) -> bool:
 
     Direct solvers (e.g. [`lineax.LU`][], [`lineax.Cholesky`][],
     [`lineax.SVD`][], [`lineax.Triangular`][], [`lineax.Diagonal`][],
-    [`lineax.Tridiagonal`][]) materialise the operator and can compute
-    determinants from their factored state.
+    [`lineax.Tridiagonal`][]) can compute determinants from their factored state.
 
     [`lineax.Normal`][] with a direct inner solver also satisfies this check.
     """
     if isinstance(solver, Normal):
         return _is_direct(solver.inner_solver)
     return isinstance(solver, AbstractDirectLinearSolver)
+
+
+def _materialise_first(solver: AbstractLinearSolver) -> bool:
+    """Returns `True` if an operator should be materialised before passing its gram
+    operator to `solver`.
+
+    This is the case for all direct solvers, except for the randomised ones, as those
+    only use matrix-vector products.
+    """
+    if isinstance(solver, Normal):
+        return _materialise_first(solver.inner_solver)
+    return _is_direct(solver) and not isinstance(solver, AbstractSketchingSolver)

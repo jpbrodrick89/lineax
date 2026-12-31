@@ -15,9 +15,6 @@
 from typing import Any
 
 import equinox as eqx
-import equinox.internal as eqxi
-import jax
-import jax.lax as lax
 import jax.numpy as jnp
 from jaxtyping import Array
 
@@ -26,18 +23,25 @@ from ._operator import (
     AbstractLinearOperator,
     IdentityLinearOperator,
     in_dtype,
+    is_hermitian,
+    is_negative_semidefinite,
+    is_positive_semidefinite,
+    is_semidefinite,
+    rank_range,
     TangentLinearOperator,
     trace,
 )
-from ._solve import AbstractDirectLinearSolver, invert
+from ._solve import (
+    AbstractDirectLinearSolver,
+    check_truncated_derivative,
+    invert,
+    is_empty,
+    nondifferentiable_inputs,
+    partial_isometry_fast_path,
+    resolve_state,
+)
 from ._solver import AutoLinearSolver
-from ._solver.circulant import Circulant
-from ._solver.hevd import _masked_retained as _hevd_masked_retained, HEVD
-from ._solver.misc import ravel_vector, unravel_solution
 from ._solver.normal import Normal
-from ._solver.svd import _masked_retained as _svd_masked_retained, SVD
-from ._solver.triangular import Triangular
-from ._solver.tridiagonal import Tridiagonal
 
 
 def _det_sign_error_msg(
@@ -61,85 +65,44 @@ def _det_sign_error_msg(
     )
 
 
-def _jvp_through_state(
-    solver: "AbstractDirectLinearSolver | Normal",
+def _hermitian_partial_isometry_slogdet(
     operator: AbstractLinearOperator,
-) -> bool:
-    """Whether to differentiate this solver's own `slogdet` through its state, rather
-    than use the solve-based `trace(A^-1 dA)` rule.
+    solver: "AbstractDirectLinearSolver | Normal",
+) -> tuple[Array, Array]:
+    """`slogdet` of a Hermitian partial isometry, without a factorisation.
 
-    These are the solvers that *benefit* from being differentiated through, not merely
-    the ones that can be: `LU` differentiates perfectly well, but differentiating its
-    factorisation costs what the solves it would save cost anyway (A100, float64,
-    within 12% either way at n = 256 and n = 1024). For these three the determinant
-    comes straight from the operator's entries -- a three-term minor recurrence, an
-    FFT, or a product of the diagonal -- so differentiating it is O(n), or O(n log n)
-    for `Circulant` and O(n**2) for `Triangular`, whose operator is a dense matrix in
-    the first place. Against the solve-based rule, which for these would have to reach
-    entries of `A^-1` that no amount of structural dispatch makes cheap: the band of a
-    tridiagonal inverse needs the inverse. Only add a solver here whose `init` and
-    `slogdet` are pure JAX: `QR` would raise `NotImplementedError` for `geqrf`.
-
-    `Diagonal` is deliberately *not* here: `trace(A^-1 dA)` dispatches structurally --
-    `invert` propagates the diagonal tag and the tangent operator inherits it, so the
-    whole rule is one solve and an elementwise product, measured at 0.75x the cost of
-    differentiating `Diagonal.slogdet` itself. The solve also masks the same
-    (near-)zero entries the pseudodeterminant drops, so `well_posed=False` gradients
-    are exact zeros for the masked entries in reverse mode too, where differentiating
-    the masked `log` produced `nan`.
-
-    `slogdet` consults this to decide whether to hand the state to `_slogdet`
-    differentiably, and `_slogdet_jvp` to decide whether to use that. They have to
-    agree: the rule would otherwise differentiate a state that was stopped.
+    Its eigenvalues are all in `{-1, 0, 1}`, so `logabsdet` is zero, and the sign
+    `HEVD` would return is `(-1)**q`, for `q` the number of `-1`s. With `p` the number
+    of `1`s, `trace(A) = p - q` and `rank = p + q`, so `q = (rank - trace(A)) / 2`.
+    The rank is known statically if `rank_range` is exact, as it always is when the
+    solver assumes that the operator is full rank (see `partial_isometry_fast_path`).
+    Otherwise it is `|trace(A)|` if the operator is semidefinite (as then `p` or `q` is
+    zero), and failing that `trace(A @ A) = ||A||_F**2`. Both traces only need
+    diagonals, so structured operators keep their fast paths, and even a dense one costs
+    `O(n**2)` rather than an `O(n**3)` eigendecomposition.
     """
-    # `AutoLinearSolver` forwards `slogdet` to whatever it selected, so look through it.
-    if isinstance(solver, AutoLinearSolver):
-        solver = solver.select_solver(operator)
-    return isinstance(solver, Triangular | Tridiagonal | Circulant)
-
-
-def _factored_trace(
-    solver: "AbstractDirectLinearSolver | Normal", state: Any, dA: TangentLinearOperator
-) -> Array | None:
-    """`trace(A^+ dA)` read straight off an `SVD` or `HEVD` factorisation.
-
-    With `A^+ = V diag(1/s) U^H`, cyclicity of the trace gives
-    `trace(A^+ dA) = sum_i (1/s_i) u_i^H dA v_i` over the retained, unmasked
-    components (`v_i = u_i` and `s_i = w_i` for `HEVD`). That is one tangent matvec
-    per retained component -- `r` of them for an operator with a `MaxRankTag(r)` --
-    where the generic rule materialises the whole tangent and then solves once per
-    column of it. The state stays undifferentiated, so this also never differentiates
-    the decomposition itself, whose derivative is singular wherever singular values
-    are repeated (as the zero ones of a rank-deficient operator always are).
-
-    It is taken unconditionally, as there is no case where it loses: for a dense
-    full-rank operator, where the generic rule needs no materialisation, the factored
-    rule still halves the marginal FLOPs of differentiating (measured at n = 256 and
-    1024 by `benchmarks/determinant_speeds.py`).
-
-    Returns `None` for any other solver, which then takes the generic rule.
-    """
-    if isinstance(solver, AutoLinearSolver):
-        # `AutoLinearSolver`'s state records the solver it selected.
-        solver, state = state
-    if isinstance(solver, SVD):
-        left, values, right_h, mask = _svd_masked_retained(solver.rcond, state)
-        right = right_h.conj().T
-    elif isinstance(solver, HEVD):
-        values, left, mask = _hevd_masked_retained(solver.rcond, state)
-        right = left
+    dtype = in_dtype(operator)
+    logabsdet = jnp.zeros((), dtype=jnp.finfo(dtype).dtype)
+    # (See `slogdet` for why the identity is checked separately.)
+    if isinstance(operator, IdentityLinearOperator) or is_positive_semidefinite(
+        operator
+    ):
+        return jnp.ones((), dtype=dtype), logabsdet
+    # (If the solver assumes that the operator is full rank then `rank_range` is exact.)
+    lo, hi = rank_range(operator)
+    if is_negative_semidefinite(operator) and lo == hi:
+        return jnp.asarray((-1) ** lo, dtype=dtype), logabsdet
+    t = jnp.real(trace(operator))
+    if lo == hi:
+        rank = lo
+    elif is_semidefinite(operator):
+        rank = jnp.abs(t)
     else:
-        return None
-    *_, packed_structures = state
-    safe_values = jnp.where(mask, values, 1)
-    inv_values = jnp.where(mask, 1 / safe_values, 0).astype(left.dtype)
-
-    def tangent_mv(column):
-        column = unravel_solution(column, packed_structures)
-        return ravel_vector(dA.mv(column), packed_structures)
-
-    dA_right = jax.vmap(tangent_mv, in_axes=1, out_axes=1)(right)
-    return jnp.sum(inv_values * jnp.sum(left.conj() * dA_right, axis=0))
+        # `A` is Hermitian, so `A @ A = A^H @ A`.
+        rank = jnp.real(trace(operator @ operator))
+    q = jnp.round((rank - t) / 2)
+    sign = jnp.where(q % 2 == 1, -1, 1).astype(dtype)
+    return sign, logabsdet
 
 
 @eqx.filter_custom_jvp
@@ -150,49 +113,37 @@ def _slogdet(operator, solver, options, state):
 @_slogdet.def_jvp
 def _slogdet_jvp(primals, tangents):
     operator, solver, options, state = primals
-    t_operator, _, _, t_state = tangents
+    t_operator, _, _, _ = tangents
+    check_truncated_derivative(solver, operator)
 
-    if _jvp_through_state(solver, operator):
-        # `slogdet` left the state differentiable for exactly this, so the
-        # factorisation is differentiated where it was built, once. Rebuilding it here
-        # instead would leave two of them in the jaxpr and lean on the compiler to
-        # notice they are the same.
-        #
-        # `eqx.filter_jvp`, not `jax.jvp`: a state may carry non-array leaves --
-        # `PackedStructures` among them -- which `jax.jvp` rejects outright, and
-        # `filter_custom_jvp` hands us `None` tangents for them, which it also cannot
-        # consume.
-        return eqx.filter_jvp(
-            lambda s: solver.slogdet(s, options), (state,), (t_state,)
-        )
+    custom = solver.slogdet_jvp(operator, t_operator, state, options)
+    if custom is not None:
+        return custom
 
-    sign, lad = solver.slogdet(state, options)
+    # Not `solver.slogdet(state, options)`: `state` has no derivative, so under
+    # higher-order differentiation neither would this output.
+    sign, lad = _slogdet(operator, solver, options, state)
 
-    # d(lad)/dA = trace(A† dA), where A† is the pseudoinverse.
+    # The default rule: d(lad)/dA = trace(A† dA), where A† is the pseudoinverse.
     # operator is the only differentiable argument, so t_operator is always present.
     #
-    # `SVD` and `HEVD` read the trace straight off their factors (`_factored_trace`).
-    # Every other solver solves for it: `invert` shares this primal's factorised state,
-    # and composing it with the tangent operator lets `lx.trace` dispatch on
-    # structure: `invert` propagates the inversion-closed tags and the tangent
-    # operator inherits its primal's, so for a diagonal operator this is one solve and
-    # an elementwise product. With no structure, `diagonal(ComposedLinearOperator)`
-    # falls back to one solve per column of the materialised tangent -- the same work
-    # as a hand-rolled loop.
+    # `invert` shares this primal's factorised state, and composing it with the
+    # tangent operator lets `lx.trace` dispatch on structure: `invert` propagates the
+    # inversion-closed tags and the tangent operator inherits its primal's, so for a
+    # diagonal operator this is one solve and an elementwise product. With no
+    # structure, `diagonal(ComposedLinearOperator)` falls back to one solve per
+    # column of the materialised tangent -- the same work as a hand-rolled loop.
     #
     # `throw=True` mirrors `linear_solve`'s own JVP rule (see `_linear_solve_jvp`): a
     # failed tangent solve has nowhere to pipe an error result, so we surface it
     # loudly rather than silently returning a `nan` gradient. Pseudoinverse solvers
-    # never raise here, so the pseudodeterminant path is unchanged.
-    # This applies to this solve-based path only: the solvers handled above
-    # differentiate their own `slogdet`, and so return a non-finite gradient for a
-    # singular operator -- where `d log|det A|` genuinely does not exist -- rather
-    # than raising.
+    # (SVD, HEVD, ...) never raise here, so the pseudodeterminant path is unchanged.
+    # This applies to the default rule only: a solver with its own `slogdet_jvp` may
+    # instead return a non-finite gradient for a singular operator, where
+    # `d log|det A|` genuinely does not exist.
     dA = TangentLinearOperator(operator, t_operator)
-    lad_dot = _factored_trace(solver, state, dA)
-    if lad_dot is None:
-        inverse = invert(operator, solver, options=options, state=state, throw=True)
-        lad_dot = trace(inverse @ dA)
+    inverse = invert(operator, solver, options=options, state=state, throw=True)
+    lad_dot = trace(inverse @ dA)
 
     if jnp.issubdtype(lad_dot.dtype, jnp.complexfloating):
         # For complex A: sign carries the imaginary part of the trace
@@ -213,7 +164,10 @@ def slogdet(
 ) -> tuple[Array, Array]:
     """Compute `(sign, log|det(operator)|)` using the given direct solver.
 
-    Follows the same convention as `numpy.linalg.slogdet`.
+    Follows the same convention as `numpy.linalg.slogdet`, except that solvers which
+    allow rank deficiency (e.g. [`lineax.SVD`][], or
+    [`lineax.AutoLinearSolver`][]`(well_posed=False)`) return the pseudo-determinant of
+    a singular operator.
 
     **Arguments:**
 
@@ -225,16 +179,26 @@ def slogdet(
     - `state`: if provided, use this pre-computed factorised state instead of
         calling `solver.init`. Allows multiple determinant computations to share
         the same factorisation. This should be the result of calling
-        [`lineax.AbstractLinearSolver.init`][] on the same `operator`; when
-        differentiating, it should be built from `operator` inside the
-        differentiated computation.
+        [`lineax.AbstractLinearSolver.init`][] on the same `operator`. Derivatives are
+        with respect to `operator` only, and not `state`.
 
     **Returns:**
 
     A 2-tuple of `(sign, logabsdet)`. `sign` is `nan` when the solver cannot
     recover it cheaply (e.g. [`lineax.SVD`][] on a full-rank square matrix, or
     [`lineax.Normal`][]).
+
+    Where [`lineax.partial_isometry_tag`][] lets the solver be skipped (see there),
+    `logabsdet` is exactly `0`, so if only `logabsdet` is used under JIT, no
+    factorisation is computed. The `sign` still needs the solver, unless the operator is
+    also Hermitian (e.g. an orthogonal projector or a reflection).
     """
+    if eqx.is_array(operator):
+        raise ValueError(
+            "`lineax.slogdet(operator=...)` should be an `AbstractLinearOperator`, not "
+            "a raw JAX array. If you are trying to pass a matrix then this should be "
+            "passed as `lineax.MatrixLinearOperator(matrix)`."
+        )
     if not isinstance(solver, AbstractDirectLinearSolver | Normal):
         raise TypeError(
             "`lx.slogdet` requires a direct solver: an "
@@ -244,27 +208,29 @@ def slogdet(
         )
     if options is None:
         options = {}
-    if isinstance(operator, IdentityLinearOperator):
-        dtype = in_dtype(operator)
-        return jnp.ones((), dtype=dtype), jnp.zeros((), dtype=dtype)
-    # For the solvers whose own `slogdet` we differentiate, the state is the thing
-    # being differentiated, so it has to reach `_slogdet` with its tangent intact --
-    # both the `stop_gradient` and the `nondifferentiable` guard below would sever it.
-    # For every other solver the state is a factorisation that the generic rule only
-    # solves against, and differentiating it is a mistake we would rather catch.
-    through_state = _jvp_through_state(solver, operator)
-    if state is sentinel:
-        if through_state:
-            state = solver.init(operator, options)
-        else:
-            dynamic_op, static_op = eqx.partition(operator, eqx.is_array)
-            stopped_op = eqx.combine(lax.stop_gradient(dynamic_op), static_op)
-            state = solver.init(stopped_op, options)
-    if not through_state:
-        dynamic_state, static_state = eqx.partition(state, eqx.is_array)
-        state = eqx.combine(lax.stop_gradient(dynamic_state), static_state)
-        state = eqxi.nondifferentiable(state, name="`lx.slogdet` state")
-    return _slogdet(operator, solver, options, state)
+    partial_isometry = partial_isometry_fast_path(solver, operator, options)
+    # The (pseudo)determinant of a partial isometry has unit modulus, but its sign is
+    # cheap only if it is also Hermitian: a reflection has determinant -1 while a
+    # unitary operator any unit complex number.
+    #
+    # The identity is only considered Hermitian (and positive semidefinite) when its
+    # input and output structures match, but its determinant is `1` either way. The
+    # same goes for an operator of size zero, whose determinant is the empty product.
+    if partial_isometry and (
+        isinstance(operator, IdentityLinearOperator)
+        or is_empty(operator)
+        or is_hermitian(operator)
+    ):
+        return _hermitian_partial_isometry_slogdet(operator, solver)
+    state = resolve_state(operator, solver, state, options)
+    options, solver = nondifferentiable_inputs("slogdet", options, solver)
+    sign, logabsdet = _slogdet(operator, solver, options, state)
+    if partial_isometry:
+        # Returning a constant here (rather than the solver's own, numerically
+        # near-zero, value) means that under JIT, a caller that uses only `logabsdet`
+        # leaves the factorisation dead, and XLA eliminates it through DCE.
+        logabsdet = jnp.zeros_like(logabsdet)
+    return sign, logabsdet
 
 
 def determinant(
@@ -287,9 +253,8 @@ def determinant(
     - `state`: if provided, use this pre-computed factorised state instead of
         calling `solver.init`. Allows multiple determinant computations to share
         the same factorisation. This should be the result of calling
-        [`lineax.AbstractLinearSolver.init`][] on the same `operator`; when
-        differentiating, it should be built from `operator` inside the
-        differentiated computation.
+        [`lineax.AbstractLinearSolver.init`][] on the same `operator`. Derivatives are
+        with respect to `operator` only, and not `state`.
     - `throw`: if `True` (the default), raise an error when the sign of the
         determinant is not available (e.g. when using [`lineax.Normal`][] or
         [`lineax.SVD`][] on a full-rank square matrix). If `False`, a `nan`
@@ -299,6 +264,12 @@ def determinant(
 
     A scalar array equal to the determinant.
     """
+    if eqx.is_array(operator):
+        raise ValueError(
+            "`lineax.determinant(operator=...)` should be an `AbstractLinearOperator`, "
+            "not a raw JAX array. If you are trying to pass a matrix then this should "
+            "be passed as `lineax.MatrixLinearOperator(matrix)`."
+        )
     if options is None:
         options = {}
     sign, lad = slogdet(operator, solver, options=options, state=state)
