@@ -644,8 +644,8 @@ def trace(operator: AbstractLinearOperator) -> Scalar:
     # Not a singledispatch function. We don't attempt special handling of constant
     # diagonal operators here and instead defer to XLA to recognise the broadcast
     # followed by a reduction.
-    if not (has_unit_diagonal(operator) or is_diagonal(operator)):
-        operator = _smallest_cyclic_permutation(operator)
+    if not has_unit_diagonal(operator):
+        operator = _permute_for_trace(operator)
     return jnp.sum(diagonal(operator))
 
 
@@ -656,29 +656,57 @@ def composition_factors(
     """Returns operators that `operator` is the composition of, from left to right. This
     is just `[operator]` if it is not a composition.
 
-    Any tags on the composition as a whole are lost.
+    A composition that `is_structured` is not split up, whether it is all of `operator`
+    or a part of it, as its factors may not have that structure. Any other tags on a
+    composition are lost, e.g. for its rank or symmetry.
     """
     return [operator]
 
 
-def _smallest_cyclic_permutation(
-    operator: AbstractLinearOperator,
-) -> AbstractLinearOperator:
-    """Returns an operator with the same trace, and the smallest size possible."""
+def is_structured(operator: AbstractLinearOperator) -> bool:
+    """Whether the operator is known to have a structure with a fast path in functions
+    such as `diagonal`."""
+    return (
+        is_diagonal(operator)
+        or is_tridiagonal(operator)
+        or is_circulant(operator)
+        or is_lower_triangular(operator)
+        or is_upper_triangular(operator)
+    )
+
+
+def _permute_for_trace(operator: AbstractLinearOperator) -> AbstractLinearOperator:
+    """Returns an operator with the same trace, whose diagonal is usually cheaper: the
+    smallest cyclic permutation of the factors of `operator`.
+    """
     factors = composition_factors(operator)
-    sizes = [x.out_size() for x in factors]
     if (
-        min(sizes) == sizes[0]
-        # Otherwise they cannot be permuted. (E.g. `operator` may not be square.)
+        len(factors) == 1
+        # Then they cannot be permuted. (E.g. `operator` may not be square.)
         or not structure_equal(operator.in_structure(), operator.out_structure())
         # `trace(A @ B)` need not equal `trace(B @ A)` if either takes the real part.
         or any(maps_complex_to_real(x) for x in factors)
     ):
         return operator
-    i = sizes.index(min(sizes))
-    *factors, out = factors[i:] + factors[:i]
+    sizes = [x.out_size() for x in factors]
+    if len(set(sizes)) == 1 and any(is_structured(x) for x in factors):
+        # There is no smaller size to use, and regrouping could lose a fast path. For
+        # example `(A @ B) @ D` with `D` diagonal only needs `diagonal(A @ B)`.
+        return operator
+    starts = [i for i, size in enumerate(sizes) if size == min(sizes)]
+    # If possible then have a diagonal operator last, where it only scales the columns
+    # of a matrix. (If it is first, then XLA:CPU may be slower at the other products.)
+    start = next(
+        (
+            i
+            for i in starts
+            if is_diagonal(factors[i - 1]) and not is_diagonal(factors[i])
+        ),
+        starts[0],
+    )
+    *factors, out = factors[start:] + factors[:start]
     # Compose as `A @ (B @ C)`, not `(A @ B) @ C`, as `diagonal` is cheaper if the first
-    # operand is a single factor, e.g. if that is diagonal or materialised.
+    # operand is a single factor, e.g. if that is materialised.
     for x in reversed(factors):
         out = x @ out
     return out

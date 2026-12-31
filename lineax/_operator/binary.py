@@ -41,6 +41,7 @@ from .base import (
     is_negative_semidefinite,
     is_partial_isometry,
     is_positive_semidefinite,
+    is_structured,
     is_symmetric,
     is_tridiagonal,
     is_upper_triangular,
@@ -149,6 +150,13 @@ class ComposedLinearOperator(AbstractLinearOperator):
             self.operator2, IdentityLinearOperator
         ) and not maps_complex_to_real(self.operator2):
             return self.operator1.as_matrix()
+        if (
+            is_diagonal(self.operator2)
+            and has_matching_structures(self.operator2)
+            and not maps_complex_to_real(self.operator1)
+        ):
+            # Scale the columns, rather than applying `operator1` to each of them.
+            return self.operator1.as_matrix() * diagonal(self.operator2)[None, :]
         mv_flat = ft.partial(_mv_flat, self.operator1)
         return jax.vmap(mv_flat, in_axes=1, out_axes=1)(self.operator2.as_matrix())
 
@@ -260,6 +268,8 @@ def _(operator):
 
 @composition_factors.register(ComposedLinearOperator)
 def _(operator):
+    if is_structured(operator):
+        return [operator]
     return composition_factors(operator.operator1) + composition_factors(
         operator.operator2
     )

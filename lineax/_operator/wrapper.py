@@ -64,6 +64,7 @@ from .base import (
     is_partial_isometry,
     is_positive_semidefinite,
     is_semidefinite,
+    is_structured,
     is_symmetric,
     is_tridiagonal,
     is_upper_triangular,
@@ -322,8 +323,9 @@ def _(operator):
 @composition_factors.register(TaggedLinearOperator)
 def _(operator):
     factors = composition_factors(operator.operator)
-    # Keep the tags if it is not a composition.
-    return [operator] if len(factors) == 1 else factors
+    if len(factors) == 1 or is_structured(operator):
+        return [operator]  # Keep the tags.
+    return factors
 
 
 @composition_factors.register(NegLinearOperator)

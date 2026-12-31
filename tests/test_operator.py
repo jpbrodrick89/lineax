@@ -674,14 +674,106 @@ def test_trace_cyclic(make, dtype, getkey):
     assert not any(f"[{n},{n}]" in x for x in results)
 
 
-def test_trace_cyclic_diagonal():
-    # An operator that is tagged as diagonal takes only one matrix-vector product, so
-    # is left as it is.
-    column = jnp.array([[2.0], [0.0], [0.0]])
-    operator = lx.TaggedLinearOperator(
-        _function_operator(column) @ _function_operator(column.T), lx.diagonal_tag
-    )
-    assert lx.trace(operator) == 4
+def _flops(fn, *args):
+    analysis = jax.jit(fn).lower(*args).compile().cost_analysis()
+    if isinstance(analysis, list):
+        analysis = analysis[0]
+    if analysis is None or "flops" not in analysis:
+        pytest.skip("backend does not report a FLOP count")
+    return analysis["flops"]
+
+
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+def test_trace_cyclic_order(dtype, getkey):
+    # However they are grouped and ordered, none of these need an `r x r` product, which
+    # takes at least `n * r**2`.
+    n, r = 60, 20
+    u, v = jr.normal(getkey(), (n, r), dtype), jr.normal(getkey(), (r, n), dtype)
+    big, small = jr.normal(getkey(), (n,), dtype), jr.normal(getkey(), (r,), dtype)
+
+    def operators(u, big, v, small):
+        a, b = lx.MatrixLinearOperator(u), lx.MatrixLinearOperator(v)
+        d, s = lx.DiagonalLinearOperator(big), lx.DiagonalLinearOperator(small)
+        yield b @ d @ a
+        yield s @ b @ d @ a
+        yield b @ d @ a @ s
+        yield a @ s @ b @ d
+        yield d @ (a @ (s @ b))
+        yield s @ b @ d @ a @ s
+
+    for i, operator in enumerate(operators(u, big, v, small)):
+
+        def trace(*args, i=i):
+            return lx.trace(list(operators(*args))[i])
+
+        args = (u, big, v, small)
+        assert tree_allclose(trace(*args), jnp.trace(operator.as_matrix()))
+        # (One complex multiply-add is up to 8 flops.)
+        scale = 8 if dtype == jnp.complex128 else 2
+        assert _flops(trace, *args) < scale * n * r**2 / 2
+
+
+def _tagged(operator, tag):
+    return lx.TaggedLinearOperator(operator, tag)
+
+
+@pytest.mark.parametrize("tag", (lx.diagonal_tag, lx.tridiagonal_tag))
+@pytest.mark.parametrize("tag_whole", (False, True))
+def test_trace_cyclic_keeps_structure(tag, tag_whole, getkey):
+    # The factors of these do not have the structure of their composition, so they must
+    # not be split up, even though they have a smaller size.
+    n, r = 60, 20
+    diag = jnp.where(jnp.arange(n) < r, jr.normal(getkey(), (n,)), 0)
+    left, right = jnp.diag(diag)[:, :r], jnp.eye(r, n)
+    dense = jr.normal(getkey(), (n, n))
+
+    def operator(left, right, dense):
+        inner = lx.MatrixLinearOperator(left) @ lx.MatrixLinearOperator(right)
+        if tag_whole:
+            return _tagged(inner, tag)
+        return _tagged(inner, tag) @ lx.MatrixLinearOperator(dense)
+
+    def trace(*args):
+        return lx.trace(operator(*args))
+
+    true_matrix = jnp.diag(diag) if tag_whole else jnp.diag(diag) @ dense
+    assert tree_allclose(trace(left, right, dense), jnp.trace(true_matrix))
+    assert _flops(trace, left, right, dense) < n**2 * r / 2
+
+
+def test_trace_cyclic_square(getkey):
+    # With no smaller size to use, a chain is only regrouped if that is cheaper.
+    n = 60
+    a, b, c = (jr.normal(getkey(), (n, n)) for _ in range(3))
+    diag, bands = jr.normal(getkey(), (n,)), jr.normal(getkey(), (3, n))
+
+    def dense(a, b, c):
+        a, b, c = (lx.MatrixLinearOperator(x) for x in (a, b, c))
+        return lx.trace(a @ b @ c)
+
+    def structured(bands, column, diag):
+        tridiagonal = lx.TridiagonalLinearOperator(bands[0], bands[1, 1:], bands[2, 1:])
+        circulant = lx.CirculantLinearOperator(column)
+        return lx.trace(tridiagonal @ circulant @ lx.DiagonalLinearOperator(diag))
+
+    assert tree_allclose(dense(a, b, c), jnp.trace(a @ b @ c))
+    assert _flops(dense, a, b, c) < 3 * n**3  # One product, not two.
+    assert _flops(structured, bands, a[0], diag) < 5 * n**2
+
+
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+def test_as_matrix_composed_diagonal(dtype, getkey):
+    matrix = jr.normal(getkey(), (4, 3), dtype)
+    diag = jr.normal(getkey(), (3,), dtype)
+    true_matrix = matrix @ jnp.diag(diag)
+    for make in (lx.MatrixLinearOperator, _function_operator):
+        for diagonal in (
+            lx.DiagonalLinearOperator(diag),
+            _tagged(_function_operator(jnp.diag(diag)), lx.diagonal_tag),
+        ):
+            operator = make(matrix) @ diagonal
+            assert tree_allclose(operator.as_matrix(), true_matrix)
+            assert tree_allclose(operator.T.as_matrix(), true_matrix.T)
 
 
 def test_trace_cyclic_not_square(getkey):
