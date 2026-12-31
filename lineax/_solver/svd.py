@@ -120,16 +120,11 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
         packed_structures = pack_structures(operator)
         return (u, s, vt), eqxi.Static((lo, r)), packed_structures
 
-    def compute(
-        self,
-        state: _SVDState,
-        vector: PyTree[Array],
-        options: dict[str, Any],
-    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
-        del options
-        _, ranks, packed_structures = state
+    def _pseudoinverse(self, state: _SVDState) -> tuple[Array, Array, Array, Array]:
+        """Returns `u`, `s_inv` and `vt`, such that the pseudoinverse is
+        `vt^H @ diag(s_inv) @ u^H`, along with the rank."""
+        _, ranks, _ = state
         u, s, vt = _retained(state)
-        vector = ravel_vector(vector, packed_structures)
         lo, hi = ranks.value
         if lo == hi:
             # Every retained singular value was certified above the cutoff in `init`.
@@ -146,6 +141,18 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
             rank = mask.sum()
             safe_s = jnp.where(mask, s, 1)
             s_inv = jnp.where(mask, jnp.array(1.0) / safe_s, 0).astype(u.dtype)
+        return u, s_inv, vt, rank
+
+    def compute(
+        self,
+        state: _SVDState,
+        vector: PyTree[Array],
+        options: dict[str, Any],
+    ) -> tuple[PyTree[Array], RESULTS, dict[str, Any]]:
+        del options
+        _, _, packed_structures = state
+        u, s_inv, vt, rank = self._pseudoinverse(state)
+        vector = ravel_vector(vector, packed_structures)
         uTb = jnp.matmul(u.conj().T, vector, precision=lax.Precision.HIGHEST)
         solution = jnp.matmul(vt.conj().T, s_inv * uTb, precision=lax.Precision.HIGHEST)
         solution = unravel_solution(solution, packed_structures)
@@ -194,8 +201,16 @@ class AbstractSVD(AbstractDirectLinearSolver[_SVDState]):
         return sign, lad
 
     def slogdet_jvp(self, operator, t_operator, state, options):
-        del operator, t_operator, state, options
-        return None
+        from .._determinant import factored_slogdet_jvp  # Avoid a circular import.
+
+        _, ranks, _ = state
+        lo, _ = ranks.value
+        full_rank = lo == min(operator.in_size(), operator.out_size())
+        u, s_inv, vt, _ = self._pseudoinverse(state)
+        factors = (u, s_inv, vt.conj().T)
+        return factored_slogdet_jvp(
+            operator, t_operator, self, options, state, factors, full_rank
+        )
 
     def assume_full_rank(self):
         return False

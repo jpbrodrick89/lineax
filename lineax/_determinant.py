@@ -27,6 +27,8 @@ from ._operator import (
     is_negative_semidefinite,
     is_positive_semidefinite,
     is_semidefinite,
+    linearise,
+    matmat,
     rank_range,
     TangentLinearOperator,
     trace,
@@ -41,6 +43,7 @@ from ._solve import (
     resolve_state,
 )
 from ._solver import AutoLinearSolver
+from ._solver.misc import ravel_columns, unravel_columns
 from ._solver.normal import Normal
 
 
@@ -120,20 +123,6 @@ def _slogdet_jvp(primals, tangents):
     if custom is not None:
         return custom
 
-    # Not `solver.slogdet(state, options)`: `state` has no derivative, so under
-    # higher-order differentiation neither would this output.
-    sign, lad = _slogdet(operator, solver, options, state)
-
-    # The default rule: d(lad)/dA = trace(A† dA), where A† is the pseudoinverse.
-    # operator is the only differentiable argument, so t_operator is always present.
-    #
-    # `invert` shares this primal's factorised state, and composing it with the
-    # tangent operator lets `lx.trace` dispatch on structure: `invert` propagates the
-    # inversion-closed tags and the tangent operator inherits its primal's, so for a
-    # diagonal operator this is one solve and an elementwise product. With no
-    # structure, `diagonal(ComposedLinearOperator)` falls back to one solve per
-    # column of the materialised tangent -- the same work as a hand-rolled loop.
-    #
     # `throw=True` mirrors `linear_solve`'s own JVP rule (see `_linear_solve_jvp`): a
     # failed tangent solve has nowhere to pipe an error result, so we surface it
     # loudly rather than silently returning a `nan` gradient. Pseudoinverse solvers
@@ -141,18 +130,104 @@ def _slogdet_jvp(primals, tangents):
     # This applies to the default rule only: a solver with its own `slogdet_jvp` may
     # instead return a non-finite gradient for a singular operator, where
     # `d log|det A|` genuinely does not exist.
-    dA = TangentLinearOperator(operator, t_operator)
-    inverse = invert(operator, solver, options=options, state=state, throw=True)
-    lad_dot = trace(inverse @ dA)
+    lad_dot = _solved_trace(operator, t_operator, solver, options, state)
+    return _slogdet_jvp_from_trace(operator, solver, options, state, lad_dot)
 
+
+def _slogdet_jvp_from_trace(operator, solver, options, state, lad_dot):
+    """The output of a JVP rule for `slogdet`, given `trace(A† dA)`."""
+    # Not `solver.slogdet(state, options)`: `state` has no derivative, so under
+    # higher-order differentiation neither would this output.
+    sign, lad = _slogdet(operator, solver, options, state)
     if jnp.issubdtype(lad_dot.dtype, jnp.complexfloating):
         # For complex A: sign carries the imaginary part of the trace
         sign_dot = (lad_dot - jnp.real(lad_dot).astype(lad_dot.dtype)) * sign
         lad_dot = jnp.real(lad_dot)
     else:
         sign_dot = jnp.zeros_like(sign)
-
     return (sign, lad), (sign_dot, lad_dot)
+
+
+def _solved_trace(operator, t_operator, solver, options, state):
+    """`trace(A† dA)`, where A† is the pseudoinverse, by solving with `solver`."""
+    # `invert` shares the primal's factorised state, and composing it with the
+    # tangent operator lets `lx.trace` dispatch on structure: `invert` propagates the
+    # inversion-closed tags and the tangent operator inherits its primal's, so for a
+    # diagonal operator this is one solve and an elementwise product. With no
+    # structure, `diagonal(ComposedLinearOperator)` falls back to one solve per
+    # column of the materialised tangent -- the same work as a hand-rolled loop.
+    dA = TangentLinearOperator(operator, t_operator)
+    inverse = invert(operator, solver, options=options, state=state, throw=True)
+    return trace(inverse @ dA)
+
+
+def _tangent_matmat(operator, matrix):
+    """As `matmat`, but on arrays whose columns are flattened vectors."""
+    matrix = unravel_columns(matrix, operator.in_structure())
+    return ravel_columns(matmat(operator, matrix))
+
+
+@eqx.filter_custom_jvp
+def _pinv_factors(operator, factors, full_rank):
+    """Defines the derivatives of `factors`, which are otherwise returned unchanged.
+
+    These are `(u, v, x, y)`, where `u` and `v` are orthonormal bases for the range and
+    row space of `operator`, `x = A† u` and `y = A†ᴴ v`. So `A† = x uᴴ = v yᴴ`.
+    """
+    del operator, full_rank
+    return factors
+
+
+@_pinv_factors.def_jvp
+def _pinv_factors_jvp(primals, tangents):
+    # A decomposition is not differentiable if any singular values or eigenvalues are
+    # repeated. But these need not be diagonalising bases, just any that span the right
+    # subspaces, so choose the derivatives with `uᴴ u' = 0` and `vᴴ v' = 0`. (See "The
+    # Differentiation of Pseudo-Inverses and Nonlinear Least Squares Problems Whose
+    # Variables Separate", Golub and Pereyra, 1973.) As these are given in terms of the
+    # factors themselves, this is correct to any order.
+    operator, _, full_rank = primals
+    t_operator, _, _ = tangents
+    u, v, x, y = _pinv_factors(*primals)
+    dA = linearise(TangentLinearOperator(operator, t_operator))
+    dA_x = _tangent_matmat(dA, x)
+    c = u.conj().T @ dA_x
+    t_u = dA_x - u @ c
+    t_x = -x @ c
+    if full_rank and operator.in_size() <= operator.out_size():
+        # The row space is everything, so `v` is constant. This is an optimisation, and
+        # avoids needing to transpose the operator.
+        t_v = jnp.zeros_like(v)
+        t_y = t_u @ (u.conj().T @ y) - y @ c.conj().T
+    else:
+        dA_y = _tangent_matmat(dA.H, y)
+        d = v.conj().T @ dA_y
+        t_v = dA_y - v @ d
+        t_x = t_x + t_v @ (v.conj().T @ x)
+        t_y = t_u @ (u.conj().T @ y) - y @ d
+    return (u, v, x, y), (t_u, t_v, t_x, t_y)
+
+
+def factored_slogdet_jvp(
+    operator, t_operator, solver, options, state, factors, full_rank
+):
+    """Implements `slogdet_jvp` for a solver whose state holds factors `(u, inv, v)` of
+    the pseudoinverse, `v @ diag(inv) @ uᴴ`, where `u` and `v` have orthonormal columns.
+    `full_rank` is whether the operator is certain to be so.
+
+    This only needs one product with the tangent for each column, rather than
+    materialising it and then solving for each of its columns.
+    """
+    u, inv, v = factors
+    inv = inv[None, :]
+    # Leave out any that were masked.
+    mask = inv != 0
+    u, v = jnp.where(mask, u, 0), jnp.where(mask, v, 0)
+    u, _, x, _ = _pinv_factors(operator, (u, v, v * inv, u * inv), full_rank)
+    # `trace(A† dA) = trace(uᴴ dA x)`
+    dA = TangentLinearOperator(operator, t_operator)
+    lad_dot = jnp.sum(u.conj() * _tangent_matmat(dA, x))
+    return _slogdet_jvp_from_trace(operator, solver, options, state, lad_dot)
 
 
 def slogdet(

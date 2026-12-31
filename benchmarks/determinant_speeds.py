@@ -42,6 +42,8 @@ import jax.numpy as jnp  # noqa: E402
 import lineax as lx  # noqa: E402
 import numpy as np  # noqa: E402
 from lineax._solver import tridiagonal as _tri  # noqa: E402
+from lineax._solver.hevd import AbstractHEVD  # noqa: E402
+from lineax._solver.svd import AbstractSVD  # noqa: E402
 
 
 def time_us(fn, args, reps, trials=3):
@@ -430,20 +432,18 @@ def section_factored_trace(sizes, rank=8):
 
     Reports the *marginal* cost of differentiating -- gradient minus primal -- since
     the dense decomposition in `init` dominates both and would hide the difference.
-    The generic rule is forced by monkeypatching `_factored_trace` to decline. The
+    The generic rule is forced by monkeypatching `slogdet_jvp` to return `None`. The
     dense full-rank rows are the regression check (the factored rule must not be
     slower there); the `MaxRankTag` rows are what it is for, and show the generic
     rule's O(n) tangent matvecs and solves against the factored rule's `rank`.
     """
-    from lineax import _determinant
-
     print("\n=== `lx.slogdet` gradient: SVD/HEVD factored trace vs generic rule ===")
     print("Marginal cost over the primal: wall-clock (us) and compiled FLOPs.")
     print(
         f"{'case':>16} {'n':>6} {'factored us':>12} {'generic us':>11}"
         f" {'factored FLOPs':>15} {'generic FLOPs':>14}"
     )
-    original = _determinant._factored_trace
+    originals = {cls: cls.slogdet_jvp for cls in (AbstractHEVD, AbstractSVD)}
 
     def cases(n):
         rng = np.random.default_rng(0)
@@ -476,16 +476,18 @@ def section_factored_trace(sizes, rank=8):
             primal_us = time_us(lad, (arg,), reps)
             primal_flops = _flops(lad, arg)
             row = []
-            for declines in (False, True):
-                if declines:
-                    _determinant._factored_trace = lambda *args: None
+            for generic in (False, True):
+                if generic:
+                    for cls in originals:
+                        setattr(cls, "slogdet_jvp", lambda *args: None)
                 try:
                     grad = jax.grad(lad)
                     # Trace and compile under the patch; `time_us` jits on entry.
                     flops = _flops(grad, arg)
                     us = time_us(grad, (arg,), reps)
                 finally:
-                    _determinant._factored_trace = original
+                    for cls, original in originals.items():
+                        setattr(cls, "slogdet_jvp", original)
                 row.append((us - primal_us, flops - primal_flops))
             (f_us, f_fl), (g_us, g_fl) = row
             print(
