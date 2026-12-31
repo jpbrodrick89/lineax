@@ -637,11 +637,50 @@ def diagonal(operator: AbstractLinearOperator) -> Shaped[Array, " size"]:
 def trace(operator: AbstractLinearOperator) -> Scalar:
     """Computes the trace of a linear operator.
 
-    Shorthand for `jnp.sum(diagonal(operator))`, not a singledispatch function. We
-    don't attempt special handling of constant diagonal operators here and instead
-    defer to XLA to recognise the broadcast followed by a reduction.
+    This is `jnp.sum(diagonal(operator))`, but is cheaper for a composition with a small
+    inner dimension, e.g. `U @ V.T` for tall `U` and `V`. As `trace(A @ B)` equals
+    `trace(B @ A)`, this uses whichever cyclic permutation has the smallest size.
     """
+    # Not a singledispatch function. We don't attempt special handling of constant
+    # diagonal operators here and instead defer to XLA to recognise the broadcast
+    # followed by a reduction.
+    if not (has_unit_diagonal(operator) or is_diagonal(operator)):
+        operator = _smallest_cyclic_permutation(operator)
     return jnp.sum(diagonal(operator))
+
+
+@ft.singledispatch
+def composition_factors(
+    operator: AbstractLinearOperator,
+) -> list[AbstractLinearOperator]:
+    """Returns operators that `operator` is the composition of, from left to right. This
+    is just `[operator]` if it is not a composition.
+
+    Any tags on the composition as a whole are lost.
+    """
+    return [operator]
+
+
+def _smallest_cyclic_permutation(
+    operator: AbstractLinearOperator,
+) -> AbstractLinearOperator:
+    """Returns an operator with the same trace, and the smallest size possible."""
+    factors = composition_factors(operator)
+    sizes = [x.out_size() for x in factors]
+    if (
+        min(sizes) == sizes[0]
+        # Otherwise they cannot be permuted. (E.g. `operator` may not be square.)
+        or not structure_equal(operator.in_structure(), operator.out_structure())
+        # `trace(A @ B)` need not equal `trace(B @ A)` if either takes the real part.
+        or any(maps_complex_to_real(x) for x in factors)
+    ):
+        return operator
+    i = sizes.index(min(sizes))
+    *factors, out = factors[i:] + factors[:i]
+    # Compose from right to left, as the rightmost has the fewest columns.
+    for x in reversed(factors):
+        out = x @ out
+    return out
 
 
 @ft.singledispatch

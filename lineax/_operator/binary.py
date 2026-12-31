@@ -25,6 +25,7 @@ from .._misc import cyclic_reverse, ravel_pytree, structure_equal
 from .base import (
     AbstractLinearOperator,
     check_has_matrix,
+    composition_factors,
     conj,
     diagonal,
     first_column,
@@ -242,17 +243,26 @@ def _(operator):
         diag = diag.at[1:].add(lower1 * upper2)
         diag = diag.at[:-1].add(upper1 * lower2)
         return diag
-    if is_materialised(op1) and is_materialised(op2):
-        # Both operands' entries are already stored, so compute only the diagonal's
+    if is_materialised(op1):
+        # The entries of `op1` are already stored, so compute only the diagonal's
         # `n` row-column dots. `operator.as_matrix()` would instead apply `op1` to
         # every column of `op2.as_matrix()` -- for a matrix-backed `op1` that is a
         # full matmul, computing `n**2` entries to keep `n`.
-        return jnp.einsum("ij,ji->i", op1.as_matrix(), op2.as_matrix())
-    # For a non-materialised operand, `as_matrix` costs one `mv` per column whichever
+        size = min(operator.in_size(), operator.out_size())
+        rows, columns = op1.as_matrix()[:size], op2.as_matrix()[:, :size]
+        return jnp.einsum("ij,ji->i", rows, columns)
+    # For a non-materialised `op1`, `as_matrix` costs one `mv` per column whichever
     # way it is sliced, so `operator.as_matrix()` -- `op1.mv` applied to each column of
     # `op2.as_matrix()` -- is already optimal-order, and applies `op1` the fewest times
     # when the composition is rectangular.
     return jnp.diag(operator.as_matrix())
+
+
+@composition_factors.register(ComposedLinearOperator)
+def _(operator):
+    return composition_factors(operator.operator1) + composition_factors(
+        operator.operator2
+    )
 
 
 @is_materialised.register(AddLinearOperator)

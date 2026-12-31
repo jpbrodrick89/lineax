@@ -46,6 +46,7 @@ from .base import (
     AbstractLinearOperator,
     AbstractTaggedLinearOperator,
     as_frozenset,
+    composition_factors,
     conj,
     diagonal,
     diagonal_via_mv,
@@ -316,6 +317,31 @@ def _(operator):
     if is_diagonal(operator) and not is_materialised(operator.operator):
         return diagonal_via_mv(operator)
     return diagonal(operator.operator)
+
+
+@composition_factors.register(TaggedLinearOperator)
+def _(operator):
+    factors = composition_factors(operator.operator)
+    # Keep the tags if it is not a composition.
+    return [operator] if len(factors) == 1 else factors
+
+
+@composition_factors.register(NegLinearOperator)
+def _(operator):
+    first, *rest = composition_factors(operator.operator)
+    return [-first, *rest]
+
+
+@composition_factors.register(MulLinearOperator)
+def _(operator):
+    first, *rest = composition_factors(operator.operator)
+    return [first * operator.scalar, *rest]
+
+
+@composition_factors.register(DivLinearOperator)
+def _(operator):
+    first, *rest = composition_factors(operator.operator)
+    return [first / operator.scalar, *rest]
 
 
 @tridiagonal.register(TaggedLinearOperator)

@@ -621,10 +621,109 @@ def test_trace(make_operator, dtype, getkey):
 
 
 def test_trace_is_not_singledispatch():
-    # `trace` is documented as `jnp.sum(diagonal(operator))` and nothing more, with
-    # all fast paths belonging in `diagonal` -- so it should stay a plain function,
-    # not a `functools.singledispatch` one (which would expose a `.register` method).
+    # Other than permuting the factors of a composition, all fast paths belong in
+    # `diagonal` -- so `trace` should stay a plain function, not a
+    # `functools.singledispatch` one (which would expose a `.register` method).
     assert not hasattr(lx.trace, "register")
+
+
+def _function_operator(matrix):
+    structure = jax.ShapeDtypeStruct((matrix.shape[1],), matrix.dtype)
+    return lx.FunctionLinearOperator(lambda x: matrix @ x, structure)
+
+
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+@pytest.mark.parametrize("make", (lx.MatrixLinearOperator, _function_operator))
+def test_trace_cyclic(make, dtype, getkey):
+    n, r = 11, 2
+    u, dense = jr.normal(getkey(), (n, r), dtype), jr.normal(getkey(), (n, n), dtype)
+    diag, v = jr.normal(getkey(), (r,), dtype), jr.normal(getkey(), (r, n), dtype)
+
+    def operators(u, diag, v, dense):
+        low_rank = make(u) @ lx.DiagonalLinearOperator(diag) @ make(v)
+        yield low_rank
+        yield low_rank @ make(dense)
+        yield make(dense) @ low_rank
+        yield make(dense) @ (-low_rank / 2) @ (low_rank * 3)
+        yield lx.TaggedLinearOperator(low_rank, lx.MaxRankTag(r)) @ make(dense)
+
+    def true_matrices(u, diag, v, dense):
+        low_rank = u @ jnp.diag(diag) @ v
+        yield low_rank
+        yield low_rank @ dense
+        yield dense @ low_rank
+        yield -1.5 * dense @ low_rank @ low_rank
+        yield low_rank @ dense
+
+    def traces(*args):
+        return jnp.stack([lx.trace(x) for x in operators(*args)])
+
+    def true_traces(*args):
+        return jnp.stack([jnp.trace(x) for x in true_matrices(*args)])
+
+    args = (u, diag, v, dense)
+    t_args = jtu.tree_map(lambda x: jr.normal(getkey(), x.shape, dtype), args)
+    out = jax.jvp(traces, args, t_args)
+    true_out = jax.jvp(true_traces, args, t_args)
+    assert tree_allclose(out, true_out)
+
+    # Never forms an `n x n` matrix.
+    jaxpr = str(jax.make_jaxpr(lambda *x: traces(*x, dense))(u, diag, v))
+    results = [line.split(" = ")[0] for line in jaxpr.splitlines() if " = " in line]
+    assert len(results) > 0
+    assert not any(f"[{n},{n}]" in x for x in results)
+
+
+def test_trace_cyclic_diagonal():
+    # An operator that is tagged as diagonal takes only one matrix-vector product, so
+    # is left as it is.
+    column = jnp.array([[2.0], [0.0], [0.0]])
+    operator = lx.TaggedLinearOperator(
+        _function_operator(column) @ _function_operator(column.T), lx.diagonal_tag
+    )
+    assert lx.trace(operator) == 4
+
+
+def test_trace_cyclic_not_square(getkey):
+    # The factors cannot be permuted.
+    a, b = jr.normal(getkey(), (5, 2)), jr.normal(getkey(), (2, 4))
+    for x, y in ((a, b), (b.T, a.T)):
+        for make in (lx.MatrixLinearOperator, _function_operator):
+            operator = lx.MatrixLinearOperator(x) @ make(y)
+            assert tree_allclose(lx.diagonal(operator), jnp.diag(x @ y))
+            assert tree_allclose(lx.trace(operator), jnp.trace(x @ y))
+
+    # Square, but the input and output have different structures.
+    structure = (jax.ShapeDtypeStruct((2,), float), jax.ShapeDtypeStruct((3,), float))
+    b = jr.normal(getkey(), (2, 5))
+    inner = lx.FunctionLinearOperator(lambda x: b @ jnp.concatenate(x), structure)
+    operator = lx.MatrixLinearOperator(a) @ inner
+    assert tree_allclose(lx.trace(operator), jnp.trace(a @ b))
+
+
+def test_trace_cyclic_empty():
+    operator = lx.MatrixLinearOperator(jnp.zeros((3, 0))) @ lx.MatrixLinearOperator(
+        jnp.zeros((0, 3))
+    )
+    assert lx.trace(operator) == 0
+
+
+def test_trace_cyclic_real_part(getkey):
+    # `trace(A @ B)` need not equal `trace(B @ A)` if one of them takes the real part.
+    dtype = jnp.complex128
+    a = jr.normal(getkey(), (4, 3))
+    b, c = jr.normal(getkey(), (3, 2), dtype), jr.normal(getkey(), (2, 4), dtype)
+    take_real = lx.FunctionLinearOperator(
+        lambda x: (b @ x).real, jax.ShapeDtypeStruct((2,), dtype)
+    )
+    to_complex = lx.IdentityLinearOperator(
+        jax.ShapeDtypeStruct((4,), jnp.float64), jax.ShapeDtypeStruct((4,), dtype)
+    )
+    # The smallest size is that of the complex output of `c`.
+    operator = lx.MatrixLinearOperator(a) @ (
+        take_real @ (lx.MatrixLinearOperator(c) @ to_complex)
+    )
+    assert tree_allclose(lx.trace(operator), jnp.trace(a @ (b @ c).real))
 
 
 @pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
