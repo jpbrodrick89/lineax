@@ -677,7 +677,8 @@ def _smallest_cyclic_permutation(
         return operator
     i = sizes.index(min(sizes))
     *factors, out = factors[i:] + factors[:i]
-    # Compose from right to left, as the rightmost has the fewest columns.
+    # Compose as `A @ (B @ C)`, not `(A @ B) @ C`, as `diagonal` is cheaper if the first
+    # operand is a single factor, e.g. if that is diagonal or materialised.
     for x in reversed(factors):
         out = x @ out
     return out
