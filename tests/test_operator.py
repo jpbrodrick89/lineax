@@ -1329,6 +1329,30 @@ def test_diagonal_solver_empty():
     assert out.result == lx.RESULTS.successful
 
 
+@pytest.mark.parametrize("size", (0, 1, 2, 5))
+@pytest.mark.parametrize("dtype", (jnp.float64, jnp.complex128))
+def test_tridiagonal_mv(dtype, size, getkey):
+    off_size = max(size - 1, 0)
+    bands = tuple(jr.normal(getkey(), (n,), dtype) for n in (size, off_size, off_size))
+    vectors = jr.normal(getkey(), (size, 3), dtype)
+
+    def mv(bands, vectors):
+        operator = lx.TridiagonalLinearOperator(*bands)
+        return jax.vmap(operator.mv, in_axes=1, out_axes=1)(vectors)
+
+    def true_mv(bands, vectors):
+        diag, lower, upper = bands
+        matrix = jnp.diag(diag)
+        if size > 1:
+            matrix = matrix + jnp.diag(lower, -1) + jnp.diag(upper, 1)
+        return matrix @ vectors
+
+    args = (bands, vectors)
+    t_args = jtu.tree_map(lambda x: jr.normal(getkey(), x.shape, dtype), args)
+    out = jax.jvp(mv, args, t_args)
+    assert tree_allclose(out, jax.jvp(true_mv, args, t_args))
+
+
 @pytest.mark.parametrize(
     "dtype", (jnp.float32, jnp.float64, jnp.complex64, jnp.complex128)
 )

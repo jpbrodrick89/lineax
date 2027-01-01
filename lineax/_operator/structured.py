@@ -218,10 +218,13 @@ class TridiagonalLinearOperator(AbstractLinearOperator):
             raise ValueError("upper_diagonal and diagonal do not have consistent size")
 
     def mv(self, vector):
-        a = self.upper_diagonal * vector[1:]
+        # Under `vmap`, this is faster than using `.at[].add`, which introduces
+        # transposes. Padding each input, rather than their product, is faster to
+        # differentiate.
+        a = jnp.pad(self.upper_diagonal, (0, 1)) * jnp.pad(vector[1:], (0, 1))
         b = self.diagonal * vector
-        c = self.lower_diagonal * vector[:-1]
-        return b.at[:-1].add(a).at[1:].add(c)
+        c = jnp.pad(self.lower_diagonal, (1, 0)) * jnp.pad(vector[:-1], (1, 0))
+        return b + a + c
 
     def as_matrix(self):
         (size,) = jnp.shape(self.diagonal)
