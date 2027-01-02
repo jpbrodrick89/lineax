@@ -474,3 +474,28 @@ def test_slogdet_structured_unitary(dtype, getkey):
     assert tree_allclose(lx.slogdet(operator, solver), expected)
     jaxpr = jax.make_jaxpr(lambda op: lx.slogdet(op, solver))(operator)
     assert "= lu " not in str(jaxpr)
+
+
+def test_real_and_complex(getkey):
+    # Here `(AB)^+` is not `B^+ A^+`, even though every matrix is nonsingular.
+    make_real, make_complex = _Make(getkey, jnp.float64), _Make(getkey, jnp.complex128)
+    to_complex = lx.IdentityLinearOperator(
+        jax.ShapeDtypeStruct((3,), jnp.float64),
+        jax.ShapeDtypeStruct((3,), jnp.complex128),
+    )
+    vector = jnp.ones(3)
+    real_to_real = to_complex.T @ make_complex.dense(3, 3) @ to_complex
+    with pytest.raises(ValueError, match="cannot split"):
+        lx.linear_solve(real_to_real, vector, lx.Composed(None))
+    # The other factors can still be split.
+    real = make_real.dense(3, 3)
+    # (`as_matrix` mixes dtypes, which older versions of JAX do not allow when strict.)
+    with jax.numpy_dtype_promotion("standard"):
+        solution = lx.linear_solve(real @ real_to_real, vector, lx.Composed(None)).value
+        true_solution = jnp.linalg.solve((real @ real_to_real).as_matrix(), vector)
+    assert tree_allclose(solution, true_solution)
+    real_to_complex = make_complex.dense(3, 3) @ to_complex @ make_real.dense(3, 3)
+    with pytest.raises(ValueError, match="`Composed` may only be used"):
+        lx.linear_solve(
+            real_to_complex, vector.astype(jnp.complex128), lx.Composed(None)
+        )

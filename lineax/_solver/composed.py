@@ -40,6 +40,8 @@ from .._operator import (
     is_tridiagonal,
     is_upper_triangular,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     max_rank,
     min_rank,
     MulLinearOperator,
@@ -51,7 +53,12 @@ from .._solution import RESULTS
 from .._tags import RankRangeTag
 from .auto import AutoLinearSolver
 from .base import AbstractDirectLinearSolver
-from .misc import adjoint_is_traceable, assumed_rank, check_rank_compat
+from .misc import (
+    adjoint_is_traceable,
+    assumed_rank,
+    check_rank_compat,
+    check_real_or_complex,
+)
 
 
 class _Adjoint(AbstractDirectLinearSolver[AbstractLinearOperator]):
@@ -122,6 +129,14 @@ def _is_coisometry(operator: AbstractLinearOperator) -> bool:
     )
 
 
+def _mixes_real_complex(operator: AbstractLinearOperator) -> bool:
+    """Whether `operator` maps real to complex, or complex to real. A composition with
+    one of these cannot be split, as the rank of its matrix does not say whether it is
+    injective or surjective.
+    """
+    return maps_real_to_complex(operator) or maps_complex_to_real(operator)
+
+
 def _has_fast_solver(operator: AbstractLinearOperator) -> bool:
     """Whether solving with `operator` is cheaper than even a triangular solve."""
     return is_diagonal(operator) or is_tridiagonal(operator) or is_circulant(operator)
@@ -171,6 +186,8 @@ def _flatten(
         chain, scaled = _flatten(operator.operator, rank)
         scaled = [*scaled, operator]
     elif isinstance(operator, ComposedLinearOperator):
+        if any(map(_mixes_real_complex, (operator.operator1, operator.operator2))):
+            return [operator], []
         chain1, scaled1 = _flatten(operator.operator1, rank)
         chain2, scaled2 = _flatten(operator.operator2, rank)
         chain, scaled = chain1 + chain2, scaled1 + scaled2
@@ -236,6 +253,10 @@ def _split(
     if max_rank(operator) == 0:
         return [(_Adjoint(), operator)]  # The zero map.
 
+    if not is_diagonal(operator):
+        # As for `AutoLinearSolver`.
+        check_real_or_complex(solver, operator)
+
     rank = assumed_rank(solver, operator)
     chain, scaled = _flatten(operator, rank)
     if not _can_split(chain, rank) and not _keep_whole(operator):
@@ -252,7 +273,8 @@ def _split(
         raise ValueError(
             "`Composed` cannot split this operator. It must be a composition with an "
             f"inner dimension of size {rank}, its {kind} rank based on its tags and "
-            f"structure, or start or end with a (co)isometry. {hint}"
+            f"structure, or start or end with a (co)isometry. It must not convert "
+            f"between real and complex. {hint}"
         )
     pieces = [_peel(piece) for piece in _cut(chain, rank)]
 
@@ -304,7 +326,7 @@ def _combine_slogdets(
     # multiplicative if the parts are all square and nonsingular.
     nonsingular, static_sign = static.value
     signs, logabsdets = zip(*slogdets)
-    with jax.numpy_dtype_promotion("standard"):  # Real and complex factors.
+    with jax.numpy_dtype_promotion("standard"):  # Factors of different precisions.
         sign = ft.reduce(op.mul, signs)
         logabsdet = ft.reduce(op.add, logabsdets)
     if static_sign is not None:
