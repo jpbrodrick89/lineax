@@ -205,6 +205,10 @@ def check_rank_range(
         solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
     )
     cutoff = rcond * jnp.max(magnitudes)
+    # Usually above the roundoff error. The default `rcond` may be far above it.
+    small_rcond = f"{10 * jnp.finfo(magnitudes.dtype).eps:.1e}"
+    is_float64 = magnitudes.dtype == jnp.float64
+    use_float64 = "" if is_float64 else "use a higher precision (e.g. `float64`), or "
     if lo > 0:
         values = eqx.error_if(
             values,
@@ -214,10 +218,10 @@ def check_rank_range(
             "its singular values lie above the rcond threshold. Either the rank claim "
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond`. If the claim is incorrect, then remove/loosen "
-            "the rank tag. Otherwise, use a higher precision (if not already using "
-            "`float64`), or decrease `rcond` (to no less than about "
-            "`10 * jnp.finfo(dtype).eps`, below which roundoff error may be used). If "
-            "the operator is a composition of nonsingular factors that are better "
+            f"the rank tag. Otherwise, {use_float64}decrease `rcond` if it is more than "
+            f"about {small_rcond}. (With a smaller value than that, singular values "
+            "that should be zero may be treated as nonzero because of roundoff error.) "
+            "If the operator is a composition of nonsingular factors that are better "
             "conditioned, then you can also solve with each of these in turn. Set "
             "`EQX_ON_ERROR=off` to skip this check.",
         )
@@ -230,8 +234,8 @@ def check_rank_range(
             "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag, or increase `rcond` if the "
-            "smallest of these are only roundoff error (`10 * jnp.finfo(dtype).eps` is "
-            "usually enough) or if you intend a low-rank approximation (derivatives "
+            f"smallest of these are only roundoff error ({small_rcond} is usually "
+            "enough) or if you intend a low-rank approximation (derivatives "
             "with respect to the operator are then only approximate). Set "
             "`EQX_ON_ERROR=off` to skip this check.",
         )
