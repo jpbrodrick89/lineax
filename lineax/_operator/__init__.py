@@ -18,6 +18,7 @@ from .base import (
     conj as conj,
     diagonal as diagonal,
     first_column as first_column,
+    has_adjoint_pseudoinverse as has_adjoint_pseudoinverse,
     has_unit_diagonal as has_unit_diagonal,
     in_dtype as in_dtype,
     is_circulant as is_circulant,
@@ -34,17 +35,21 @@ from .base import (
     is_unitary as is_unitary,
     is_upper_triangular as is_upper_triangular,
     linearise as linearise,
+    maps_complex_to_real as maps_complex_to_real,
+    maps_real_to_complex as maps_real_to_complex,
     materialise as materialise,
     matmat as matmat,
     max_rank as max_rank,
     min_rank as min_rank,
+    partition as partition,
     rank_range as rank_range,
-    trace as trace,
+    split_sum as split_sum,
     tridiagonal as tridiagonal,
 )
 from .binary import (
     AddLinearOperator as AddLinearOperator,
     ComposedLinearOperator as ComposedLinearOperator,
+    trace as trace,
 )
 from .congruence import CongruenceLinearOperator as CongruenceLinearOperator
 from .core import (
@@ -52,6 +57,7 @@ from .core import (
     JacobianLinearOperator as JacobianLinearOperator,
     MatrixLinearOperator as MatrixLinearOperator,
     PyTreeLinearOperator as PyTreeLinearOperator,
+    try_structured_materialise as try_structured_materialise,
 )
 from .structured import (
     CirculantLinearOperator as CirculantLinearOperator,

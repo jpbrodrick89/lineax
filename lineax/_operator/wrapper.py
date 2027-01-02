@@ -67,12 +67,16 @@ from .base import (
     is_tridiagonal,
     is_upper_triangular,
     linearise,
+    maps_real_to_complex,
     materialise,
     rank_range,
     resolve_rank_range,
+    split_sum,
     tridiagonal,
     tridiagonal_via_coloring,
 )
+from .core import try_structured_materialise
+from .structured import IdentityLinearOperator
 
 
 class TaggedLinearOperator(AbstractTaggedLinearOperator):
@@ -172,6 +176,35 @@ class TangentLinearOperator(AbstractLinearOperator):
         return self.primal.out_structure()
 
 
+def _scaled_out_structure(operator: "MulLinearOperator | DivLinearOperator"):
+    out_structure = operator.operator.out_structure()
+    if _scalar_is_real(operator.scalar):
+        return out_structure
+
+    def to_complex(struct):
+        if jnp.issubdtype(struct.dtype, jnp.complexfloating):
+            return struct
+        with jax.numpy_dtype_promotion("standard"):
+            dtype = jnp.result_type(struct.dtype, operator.scalar)
+        return jax.ShapeDtypeStruct(struct.shape, dtype)
+
+    return jtu.tree_map(to_complex, out_structure)
+
+
+def _transpose_scaled(operator: "MulLinearOperator | DivLinearOperator", scale):
+    # `scale` multiplies or divides an operator by the scalar.
+    inner = operator.operator
+    if _scalar_is_real(operator.scalar) or not (
+        maps_real_to_complex(operator) or maps_real_to_complex(inner)
+    ):
+        return scale(inner.T)
+    # The transpose takes the real part. This does not commute with multiplying by a
+    # complex scalar, which must come first.
+    out_structure = operator.out_structure()
+    take_real = IdentityLinearOperator(out_structure, inner.out_structure())
+    return inner.T @ (take_real @ scale(IdentityLinearOperator(out_structure)))
+
+
 class MulLinearOperator(AbstractLinearOperator):
     """A linear operator formed by multiplying a linear operator by a scalar.
 
@@ -194,13 +227,13 @@ class MulLinearOperator(AbstractLinearOperator):
         return self.operator.as_matrix() * self.scalar
 
     def transpose(self):
-        return self.operator.T * self.scalar
+        return _transpose_scaled(self, lambda x: x * self.scalar)
 
     def in_structure(self):
         return self.operator.in_structure()
 
     def out_structure(self):
-        return self.operator.out_structure()
+        return _scaled_out_structure(self)
 
 
 # Not just `MulLinearOperator(..., -1)` for compatibility with
@@ -257,13 +290,13 @@ class DivLinearOperator(AbstractLinearOperator):
         return self.operator.as_matrix() / self.scalar
 
     def transpose(self):
-        return self.operator.T / self.scalar
+        return _transpose_scaled(self, lambda x: x / self.scalar)
 
     def in_structure(self):
         return self.operator.in_structure()
 
     def out_structure(self):
-        return self.operator.out_structure()
+        return _scaled_out_structure(self)
 
 
 @linearise.register(TaggedLinearOperator)
@@ -273,6 +306,10 @@ def _(operator):
 
 @materialise.register(TaggedLinearOperator)
 def _(operator):
+    # `operator.operator` may not know of its structure.
+    maybe_structured_op = try_structured_materialise(operator)
+    if maybe_structured_op is not operator:
+        return maybe_structured_op
     return TaggedLinearOperator(materialise(operator.operator), operator.tags)
 
 
@@ -430,16 +467,22 @@ for check in (
 
 
 @is_symmetric.register(NegLinearOperator)
-@is_symmetric.register(DivLinearOperator)
 def _(operator):
     return is_symmetric(operator.operator)
+
+
+# A real operator multiplied by a complex scalar maps real to complex, so its input and
+# output structures differ.
+@is_symmetric.register(DivLinearOperator)
+def _(operator):
+    return has_matching_structures(operator) and is_symmetric(operator.operator)
 
 
 @is_symmetric.register(MulLinearOperator)
 def _(operator):
     if _scalar_sign(operator.scalar) is _ScalarSign.zero:
         return has_matching_structures(operator)
-    return is_symmetric(operator.operator)
+    return has_matching_structures(operator) and is_symmetric(operator.operator)
 
 
 def _scalar_is_real(scalar) -> bool:
@@ -505,7 +548,7 @@ def _(operator):
 
 def _scalar_abs(scalar) -> float | None:
     """Returns the absolute value of a scalar, or `None` for JAX tracers."""
-    if isinstance(scalar, (int, float, complex, np.ndarray, np.generic)):
+    if isinstance(scalar, (int, float, complex, np.ndarray, np.number, np.bool_)):
         return float(np.abs(scalar))
     return None
 
@@ -639,6 +682,31 @@ def _(operator):
     return rank_range(operator.operator)
 
 
+# Scaling distributes over a sum: `s (A + B) = s A + s B`.
+@split_sum.register(MulLinearOperator)
+def _(operator):
+    summands = split_sum(operator.operator)
+    if summands is None:
+        return None
+    return tuple(op * operator.scalar for op in summands)
+
+
+@split_sum.register(DivLinearOperator)
+def _(operator):
+    summands = split_sum(operator.operator)
+    if summands is None:
+        return None
+    return tuple(op / operator.scalar for op in summands)
+
+
+@split_sum.register(NegLinearOperator)
+def _(operator):
+    summands = split_sum(operator.operator)
+    if summands is None:
+        return None
+    return tuple(-op for op in summands)
+
+
 for check, tag in (
     (is_diagonal, diagonal_tag),
     (has_unit_diagonal, unit_diagonal_tag),
@@ -731,6 +799,14 @@ def _(operator):
     return resolve_rank_range(operator, *rank_range(operator.operator))
 
 
+# The tags describe the sum, not its summands (a positive semidefinite sum may have
+# indefinite summands), so they are dropped. If the wrapped operator is not a sum then
+# this is `None`, and the tagged operator is left whole, tags included.
+@split_sum.register(TaggedLinearOperator)
+def _(operator):
+    return split_sum(operator.operator)
+
+
 # conj
 
 
@@ -754,7 +830,7 @@ def _scalar_conj(scalar):
         return scalar
     if isinstance(scalar, complex):
         return scalar.conjugate()
-    if isinstance(scalar, (np.ndarray, np.generic)):
+    if isinstance(scalar, (np.ndarray, np.number, np.bool_)):
         return np.conj(scalar)
     return jnp.conj(scalar)
 

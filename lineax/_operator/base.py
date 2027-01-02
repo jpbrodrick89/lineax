@@ -15,12 +15,12 @@
 import abc
 import functools as ft
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from operator import add  # The standard library, not a Lineax operator.
 from typing import NoReturn, TypeVar
 
 import equinox as eqx
 import jax
-import jax.flatten_util as jfu
 import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
@@ -28,12 +28,12 @@ from jaxtyping import (
     Array,
     Inexact,
     PyTree,  # pyright: ignore
-    Scalar,
     Shaped,
 )
 
 from .._misc import (
     default_floating_dtype,
+    ravel_pytree,
     strip_weak_dtype,
     structure_equal,
 )
@@ -415,6 +415,14 @@ def materialise(operator: AbstractLinearOperator) -> AbstractLinearOperator:
     Materialisation sometimes improves compile time or run time. It usually increases
     memory usage.
 
+    In particular, if an operator is known to be diagonal, tridiagonal or circulant,
+    e.g. from its tags, then only its diagonals or first column are computed and stored,
+    using at most three matrix-vector products. This may greatly speed up repeated or
+    batched matrix-vector products, such as `jax.vmap(operator.mv)`, beyond what
+    [`lineax.linearise`][] provides. (The exception is a circulant operator whose
+    function is cheap, such as a shift, as each product with the materialised operator
+    requires an FFT.)
+
     For example:
     ```python
     large_function = ...
@@ -491,18 +499,82 @@ def matmat(operator: AbstractLinearOperator, matrix: PyTree[Array]) -> PyTree[Ar
     return jax.vmap(operator.mv, in_axes=-1, out_axes=-1)(matrix)
 
 
+def _any_dtype(structure: PyTree[jax.ShapeDtypeStruct], kind) -> bool:
+    return any(jnp.issubdtype(s.dtype, kind) for s in jtu.tree_leaves(structure))
+
+
+def maps_complex_to_real(operator: AbstractLinearOperator) -> bool:
+    """Whether any part of the input is complex and any part of the output is real.
+
+    Such an operator takes the real part of a product with a complex matrix.
+    """
+    return _any_dtype(operator.in_structure(), jnp.complexfloating) and _any_dtype(
+        operator.out_structure(), jnp.floating
+    )
+
+
+def maps_real_to_complex(operator: AbstractLinearOperator) -> bool:
+    """Whether any part of the input is real and any part of the output is complex."""
+    return _any_dtype(operator.in_structure(), jnp.floating) and _any_dtype(
+        operator.out_structure(), jnp.complexfloating
+    )
+
+
+# We raise an error rather than support operators from complex to real, as decided in
+# https://github.com/patrick-kidger/lineax/pull/114. See also
+# https://github.com/patrick-kidger/optimistix/issues/76.
+split_input_help = """
+For example, if all of the inputs are complex, and all of the outputs are real:
+```
+real = jax.eval_shape(lambda x: jax.tree.map(jnp.real, x), operator.in_structure())
+real_operator = lx.FunctionLinearOperator(
+    lambda x: operator.mv(jax.tree.map(jax.lax.complex, *x)), (real, real)
+)
+real, imag = lx.linear_solve(real_operator, vector, lx.QR()).value
+solution = jax.tree.map(jax.lax.complex, real, imag)
+```"""
+split_output_help = """
+For example, if all of the inputs are real, and all of the outputs are complex:
+```
+split = lambda x: (jax.tree.map(jnp.real, x), jax.tree.map(jnp.imag, x))
+real_operator = lx.FunctionLinearOperator(
+    lambda x: split(operator.mv(x)), operator.in_structure()
+)
+solution = lx.linear_solve(real_operator, split(vector), lx.QR()).value
+```
+Note that a solution might only exist in the least-squares sense."""
+
+
+def check_has_matrix(operator: AbstractLinearOperator) -> None:
+    """Raises an error if `operator` maps complex to real. This is only linear over the
+    real numbers, so it is not a product with a complex matrix.
+    """
+    if not maps_complex_to_real(operator):
+        return
+    if is_diagonal(operator) and has_matching_structures(operator):
+        # Each real output only depends on a real input.
+        return
+    raise ValueError(
+        "An operator with complex inputs and real outputs cannot be represented as a "
+        "matrix, as it is only linear over the real numbers. Instead, use the "
+        "equivalent operator that acts on the real and imaginary parts of the input."
+        + split_input_help
+    )
+
+
 def diagonal_via_mv(operator: AbstractLinearOperator) -> Shaped[Array, " size"]:
     """Extracts the diagonal via a single `operator.mv` against a vector of ones.
 
     Valid whenever `is_diagonal(operator)`.
     """
+    check_has_matrix(operator)
     # Built in the trace, not under `ensure_compile_time_eval`: a concrete array above
     # `jax_embedded_constants_max_bytes` becomes a runtime argument, and XLA can then
     # no longer see that it is all ones (to fold e.g. `linear_solve`'s finiteness
     # check on it). As a traced broadcast it is free.
     basis = jtu.tree_map(lambda s: jnp.ones(s.shape, s.dtype), operator.in_structure())
     diag_as_pytree = operator.mv(basis)
-    diag, _ = jfu.ravel_pytree(diag_as_pytree)
+    diag, _ = ravel_pytree(diag_as_pytree)
     return diag
 
 
@@ -512,9 +584,10 @@ def tridiagonal_via_coloring(operator: AbstractLinearOperator):
 
     Valid whenever `is_tridiagonal(operator)`.
     """
+    check_has_matrix(operator)
     with jax.ensure_compile_time_eval():
         flat, unravel = strip_weak_dtype(
-            eqx.filter_eval_shape(jfu.ravel_pytree, operator.in_structure())
+            eqx.filter_eval_shape(ravel_pytree, operator.in_structure())
         )
 
         basis = jnp.zeros((3, flat.size), dtype=flat.dtype)
@@ -526,7 +599,7 @@ def tridiagonal_via_coloring(operator: AbstractLinearOperator):
         coloring = jnp.arange(flat.size) % 3
 
     compressed_as_pytree = jax.vmap(operator.mv)(basis)
-    compressed_flat = jax.vmap(lambda x: jfu.ravel_pytree(x)[0])(compressed_as_pytree)
+    compressed_flat = jax.vmap(lambda x: ravel_pytree(x)[0])(compressed_as_pytree)
 
     # unique_indices propagates through linear_transpose to set unique_indices=True
     # on the scatter, allowing assignment rather than accumulation.
@@ -566,16 +639,6 @@ def diagonal(operator: AbstractLinearOperator) -> Shaped[Array, " size"]:
     if is_diagonal(operator):
         return diagonal_via_mv(operator)
     return jnp.diag(operator.as_matrix())
-
-
-def trace(operator: AbstractLinearOperator) -> Scalar:
-    """Computes the trace of a linear operator.
-
-    Shorthand for `jnp.sum(diagonal(operator))`, not a singledispatch function. We
-    don't attempt special handling of constant diagonal operators here and instead
-    defer to XLA to recognise the broadcast followed by a reduction.
-    """
-    return jnp.sum(diagonal(operator))
 
 
 @ft.singledispatch
@@ -633,16 +696,8 @@ def has_matching_structures(operator) -> bool:
 
 def has_real_dtype(operator) -> bool:
     """Check if all dtypes in an operator's structure are real (not complex)."""
-    leaves = jtu.tree_leaves((operator.in_structure(), operator.out_structure()))
-    dtype = jnp.result_type(*leaves)
-    if jnp.issubdtype(dtype, jnp.complexfloating):
-        return False
-    elif jnp.issubdtype(dtype, jnp.floating):
-        return True
-    else:
-        assert False, (
-            "Only `jnp.floating` and `jnp.complexfloating` dtypes are understood."
-        )
+    structures = (operator.in_structure(), operator.out_structure())
+    return not _any_dtype(structures, jnp.complexfloating)
 
 
 @ft.singledispatch
@@ -662,16 +717,17 @@ def first_column(operator: AbstractLinearOperator) -> Shaped[Array, " size"]:
     efficient implementations. If you don't know what kind of operator you might have,
     then this function ensures that you always get the most efficient implementation.
     """
+    check_has_matrix(operator)
     # The default for unregistered types: the matvec is a correct answer for any
     # operator.
     with jax.ensure_compile_time_eval():
         flat, unravel = strip_weak_dtype(
-            eqx.filter_eval_shape(jfu.ravel_pytree, operator.in_structure())
+            eqx.filter_eval_shape(ravel_pytree, operator.in_structure())
         )
     # Built in the trace, as in `diagonal_via_mv`: a concrete basis vector would be
     # passed in as a runtime argument rather than generated in place.
-    basis = unravel(jnp.zeros(flat.size, flat.dtype).at[0].set(1))
-    return jfu.ravel_pytree(operator.mv(basis))[0]
+    basis = unravel(jnp.zeros(flat.size, flat.dtype).at[:1].set(1))
+    return ravel_pytree(operator.mv(basis))[0]
 
 
 @ft.singledispatch
@@ -1163,3 +1219,162 @@ def is_unitary(operator: AbstractLinearOperator) -> bool:
 
 # The core operators use the default `is_partial_isometry`; IdentityLinearOperator, the
 # wrappers and the compositions register their own.
+
+
+def has_adjoint_pseudoinverse(operator: AbstractLinearOperator) -> bool:
+    """Whether the pseudoinverse of `operator` is known to be its conjugate transpose.
+
+    This is true of any partial isometry, unless it maps real to complex (or vice
+    versa), as the tag then describes its matrix. If the matrix has orthonormal columns
+    then the operator preserves the norm of real vectors, so it is still true. But it
+    need not be if the matrix is wide, e.g. for a real FFT.
+    """
+    if not is_partial_isometry(operator):
+        return False
+    if maps_real_to_complex(operator) and min_rank(operator) < operator.in_size():
+        return False
+    if maps_complex_to_real(operator) and min_rank(operator) < operator.out_size():
+        return False
+    return True
+
+
+@ft.singledispatch
+def split_sum(
+    operator: AbstractLinearOperator,
+) -> tuple[AbstractLinearOperator, ...] | None:
+    """Splits a linear operator into the operators it is a sum of, one level deep.
+
+    For example, `split_sum(A + B)` is `(A, B)`, and `split_sum(2 * (A + B))` is
+    `(2 * A, 2 * B)`. This is used by [`lineax.partition`][], which calls it
+    recursively.
+
+    To let [`lineax.partition`][] look inside a custom linear operator, register a rule
+    for it with `split_sum.register`. The returned operators must sum to exactly
+    `operator`, and have its input and output structures. They should not carry tags
+    that only hold for the sum: for example, a positive semidefinite sum may have
+    indefinite summands. They should also not be any more expensive to apply than
+    `operator` itself, which is why `A @ (B + C)` is not split.
+
+    **Arguments:**
+
+    - `operator`: a linear operator.
+
+    **Returns:**
+
+    A tuple of at least two linear operators that sum to `operator`, or `None` if
+    `operator` is not known to be a sum. (A wrapper can return the summands of the
+    operator it wraps, as is done for [`lineax.TaggedLinearOperator`][].)
+    """
+    # Unlike most of the functions here, this deliberately does not raise for
+    # unregistered types: treating an operator as not a sum is always correct, so
+    # third-party operators work without registering anything.
+    del operator
+    return None
+
+
+def _sum(operators: list[AbstractLinearOperator]) -> AbstractLinearOperator | None:
+    # Pairwise, so that the depth of the sum grows only logarithmically with the
+    # number of summands. (A chain of them can exceed the recursion limit of the
+    # functions that walk it.)
+    return jax.tree.reduce_associative(
+        add,
+        operators,
+        identity=None,
+        is_leaf=lambda x: isinstance(x, AbstractLinearOperator),
+    )
+
+
+def _partition_summands(
+    operator: AbstractLinearOperator,
+    filter_fn: Callable[[AbstractLinearOperator], bool],
+    preserve_fn: Callable[[AbstractLinearOperator], bool] | None,
+) -> tuple[list[AbstractLinearOperator], list[AbstractLinearOperator]]:
+    # `filter_fn` takes priority: an operator satisfying both goes into `matching`.
+    if filter_fn(operator):
+        return [operator], []
+    summands = split_sum(operator)
+    if summands is None:
+        return [], [operator]
+    if len(summands) < 2:
+        # `(operator,)` would recurse forever, and `()` would make it disappear.
+        raise ValueError(
+            "`lineax.split_sum` must return at least two summands, or `None` if the "
+            f"operator is not a sum, but returned {len(summands)} for a "
+            f"{type(operator).__name__}."
+        )
+    # Recursing on each summand also re-checks `filter_fn` after scaling, as a scaled
+    # summand like `-A` is itself a summand here. (Scaling need not preserve the
+    # property: if `A` is positive semidefinite then `-A` is not.)
+    matching, rest = [], []
+    for summand in summands:
+        summand_matching, summand_rest = _partition_summands(
+            summand, filter_fn, preserve_fn
+        )
+        matching.extend(summand_matching)
+        rest.extend(summand_rest)
+    if not matching:
+        # Nothing to split off, so keep the operator whole: rebuilding it from its
+        # summands would drop its tags, and cost time for a large sum.
+        return [], [operator]
+    if preserve_fn is not None and rest and preserve_fn(operator):
+        # Don't split an operator satisfying `preserve_fn` if what it would leave in
+        # `rest` doesn't. The sum is checked, rather than each summand, as
+        # `preserve_fn` need not be preserved by addition (e.g. a bound on the rank).
+        rest_sum = _sum(rest)
+        assert rest_sum is not None
+        if not preserve_fn(rest_sum):
+            return [], [operator]
+    return matching, rest
+
+
+def partition(
+    operator: AbstractLinearOperator,
+    filter_fn: Callable[[AbstractLinearOperator], bool],
+    preserve_fn: Callable[[AbstractLinearOperator], bool] | None = None,
+) -> tuple[AbstractLinearOperator | None, AbstractLinearOperator | None]:
+    """Splits a linear operator into a sum of two: the part that satisfies a filter,
+    and the rest. (Similar to `equinox.partition`.)
+
+    For example, if only `D` is diagonal, then
+    `partition(A + D + B, lineax.is_diagonal)` returns `D` and `A + B`.
+
+    This looks inside sums, scalings (including negation) and
+    [`lineax.TaggedLinearOperator`][]s, and any custom operator registered with
+    [`lineax.split_sum`][]. Splitting a tagged operator drops its tags, as they need not
+    hold for its summands. Use `preserve_fn` to keep a property that you need.
+
+    **Arguments:**
+
+    - `operator`: a linear operator.
+    - `filter_fn`: a function taking a linear operator and returning a Python `bool`,
+        for example [`lineax.is_diagonal`][]. It must be preserved by addition: if two
+        operators satisfy it, then so must their sum. This is not true of e.g. a limit
+        on [`lineax.max_rank`][].
+    - `preserve_fn`: optionally, another such function, for a property that `rest`
+        should keep. An operator that satisfies it is only split if what is left of it
+        in `rest` does too. For example, let
+        `K = TaggedLinearOperator(K1 + 1e-6 * I, positive_semidefinite_tag)`, with `K1`
+        untagged. Then partitioning `K + D` with [`lineax.is_positive_semidefinite`][]
+        returns `D` and `K`, rather than `1e-6 * I + D` and `K1`. This need not be
+        preserved by addition, so it can be a limit on the rank. If `operator` itself
+        does not satisfy it, then `rest` may not either, so check this if you need it.
+
+    **Returns:**
+
+    A 2-tuple of `(matching, rest)`, with `operator = matching + rest`. Either is `None`
+    if there are no such summands.
+
+    **Raises:**
+
+    A `ValueError` if `matching` does not satisfy `filter_fn`, i.e. if `filter_fn` is
+    not preserved by addition.
+    """
+    matching, rest = _partition_summands(operator, filter_fn, preserve_fn)
+    matching_sum = _sum(matching)
+    if matching_sum is not None and not filter_fn(matching_sum):
+        raise ValueError(
+            "`lineax.partition`: the summands satisfying `filter_fn` add up to an "
+            "operator that does not satisfy it, so `filter_fn` is not preserved by "
+            "addition."
+        )
+    return matching_sum, _sum(rest)

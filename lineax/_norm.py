@@ -28,27 +28,40 @@ from ._misc import complex_to_real_dtype, default_floating_dtype
 # `_operator` must not import `_norm` at module level, as `_norm` imports `_operator`.
 from ._operator import (
     AbstractLinearOperator,
-    linearise,
     matmat,
     TangentLinearOperator,
 )
 
 
-def tree_dot(tree1: PyTree[ArrayLike], tree2: PyTree[ArrayLike]) -> Inexact[Array, ""]:
-    """Compute the dot product of two pytrees of arrays with the same pytree
-    structure."""
+def _leaf_dots(tree1: PyTree[ArrayLike], tree2: PyTree[ArrayLike]) -> list[Array]:
     leaves1, treedef1 = jtu.tree_flatten(tree1)
     leaves2, treedef2 = jtu.tree_flatten(tree2)
     if treedef1 != treedef2:
         raise ValueError("trees must have the same structure")
     assert len(leaves1) == len(leaves2)
-    dots = []
-    for leaf1, leaf2 in zip(leaves1, leaves2):
-        dots.append(jnp.vdot(leaf1, leaf2, precision=jax.lax.Precision.HIGHEST))
+    return [
+        jnp.vdot(leaf1, leaf2, precision=jax.lax.Precision.HIGHEST)
+        for leaf1, leaf2 in zip(leaves1, leaves2)
+    ]
+
+
+def _sum_dots(dots: list[Array]) -> Inexact[Array, ""]:
     if len(dots) == 0:
         return jnp.array(0, default_floating_dtype())
     else:
         return ft.reduce(jnp.add, dots)
+
+
+def tree_dot(tree1: PyTree[ArrayLike], tree2: PyTree[ArrayLike]) -> Inexact[Array, ""]:
+    """Compute the dot product of two pytrees of arrays with the same pytree
+    structure."""
+    return _sum_dots(_leaf_dots(tree1, tree2))
+
+
+def _tree_dot_real(tree1: PyTree[ArrayLike], tree2: PyTree[ArrayLike]) -> Scalar:
+    # The real part of `tree_dot`. Unlike `tree_dot`, this is still an inner product if
+    # some leaves are real and others are complex, and it needs no dtype promotion.
+    return _sum_dots([dot.real for dot in _leaf_dots(tree1, tree2)])
 
 
 def tree_dot_columns(x: PyTree[Array], y: PyTree[Array]) -> Inexact[Array, "k m"]:
@@ -94,7 +107,7 @@ def _quad_form_jvp(primals, tangents):
         g = tree_dot_columns(t_x, ax)
         t_out = t_out + (g + g.conj().T)
     if any(t is not None for t in jax.tree.leaves(t_operator, is_leaf=_is_none)):
-        t_operator = linearise(TangentLinearOperator(operator, t_operator))
+        t_operator = TangentLinearOperator(operator, t_operator)
         t_out = t_out + tree_dot_columns(x, matmat(t_operator, x))
     return out, t_out
 
@@ -105,7 +118,7 @@ def sum_squares(x: PyTree[ArrayLike]) -> Scalar:
     Considering the input `x` as a flat vector `(x_1, ..., x_n)`, then this computes
     `Σ_i x_i^2`
     """
-    return tree_dot(x, x).real
+    return _tree_dot_real(x, x)
 
 
 def two_norm(x: PyTree[ArrayLike]) -> Scalar:
@@ -148,7 +161,7 @@ def _two_norm_jvp(x, tx):
     # unknown scale).
     with jax.numpy_dtype_promotion("standard"):
         div = (x**ω / denominator).ω
-    t_out = tree_dot(div, tx).real
+    t_out = _tree_dot_real(div, tx)
     t_out = jnp.where(pred, 0, t_out)
     return out, t_out
 
