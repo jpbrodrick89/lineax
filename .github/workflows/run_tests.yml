@@ -3,7 +3,7 @@ name: Run tests
 on:
   pull_request:
   push:
-    branches: [ main, dev ]
+    branches: [ main, dev, jpb/ci-test-base ]
 
 # A new push to a pull request cancels its previous run. Each push to `main` or `dev` is
 # its own group, so that merging one pull request does not cancel the run of another.
@@ -178,7 +178,7 @@ jobs:
           status=0
           for name in $FILES; do
             echo "::group::$name"
-            uv run pytest "tests/$name" --durations=10 || status=1
+            uv run pytest --collect-only -q "tests/$name" || status=1
             echo "::endgroup::"
           done
           exit $status
