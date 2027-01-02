@@ -235,11 +235,12 @@ def check_rank_range(
             "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag. Or if the smallest of these are "
-            f"only roundoff error, then increase `rcond`: {small_rcond} is usually "
-            "enough, but more may be needed if the operator was itself computed with "
-            "roundoff error, e.g. as `X.T @ X`. You can also increase it if you intend "
-            "a low-rank approximation, but derivatives with respect to the operator "
-            "are then only approximate. Set `EQX_ON_ERROR=off` to skip this check.",
+            "only roundoff error, then increase `rcond`. A value of "
+            f"{small_rcond} is usually enough, but more may be needed if the operator "
+            "was itself computed with roundoff error, e.g. as `X.T @ X`. You can also "
+            "increase it if you intend a low-rank approximation, but derivatives with "
+            "respect to the operator are then only approximate. Set "
+            "`EQX_ON_ERROR=off` to skip this check.",
         )
     return values
 

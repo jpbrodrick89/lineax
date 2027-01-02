@@ -925,6 +925,9 @@ def test_target_rank_checks_semidefinite(tag, sign):
     # The last value may be due to roundoff error, and is left out, so is harmless.
     expected = sign * jnp.array([0.1, 0.125, 0.0, 0.0])
     assert jnp.allclose(solve([10.0, 8.0, 3.0, -1e-3]), expected)
+    # Also if one that is kept is only roundoff error.
+    expected = sign * jnp.array([0.1, 0.0, 0.0, 0.0])
+    assert jnp.allclose(solve([10.0, 0.0, -1e-17, -2e-17]), expected)
     # Here it would be left out because of the tag, but is larger than one that is kept.
     with pytest.raises(eqx.EquinoxRuntimeError, match="semidefinite"):
         solve([10.0, 3.0, 1.0, -8.0])
