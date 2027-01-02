@@ -157,3 +157,4 @@ def test_matmat_function_operator():
     assert out["c"].shape == (2, 2, 5)
     expected = operator.as_matrix() @ _flatten_columns(matrix)
     assert tree_allclose(_flatten_columns(out), expected)
+raise RuntimeError("deliberate")
