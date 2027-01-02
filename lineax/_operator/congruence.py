@@ -33,6 +33,8 @@ from .base import (
     is_unitary,
     is_upper_triangular,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     materialise,
     rank_range,
     tridiagonal,
@@ -89,9 +91,6 @@ class CongruenceLinearOperator(AbstractLinearOperator):
             raise ValueError("Incompatible linear operator structures")
 
     def mv(self, vector):
-        maybe_structured_op = try_structured_materialise(self)
-        if maybe_structured_op is not self:
-            return maybe_structured_op.mv(vector)
         return self.P.H.mv(self.operator.mv(self.P.mv(vector)))
 
     def as_matrix(self):
@@ -121,6 +120,10 @@ def _as_composed(
     A: AbstractLinearOperator, P: AbstractLinearOperator
 ) -> ComposedLinearOperator:
     return ComposedLinearOperator(P.H, ComposedLinearOperator(A, P))
+
+
+def _mixes_real_complex(operator: AbstractLinearOperator) -> bool:
+    return maps_real_to_complex(operator) or maps_complex_to_real(operator)
 
 
 for transform in (linearise, conj):
@@ -203,16 +206,25 @@ def _(operator):
     # Sylvester's rank inequality. In general this applies to both products, but if
     # `A = B.H @ B` then `rank(P.H @ A @ P) == rank(B @ P)`.
     null = operator.P.out_size() - lo_P
-    loss = null if is_semidefinite(operator.operator) else 2 * null
-    return max(0, lo - loss), min(hi, hi_P)
+    semidefinite = is_semidefinite(operator.operator)
+    loss = null if semidefinite else 2 * null
+    lo, hi = max(0, lo - loss), min(hi, hi_P)
+    if maps_real_to_complex(operator.P):
+        # Each complex dimension in between can hold two real ones.
+        hi = min(2 * hi, operator.in_size())
+    if _mixes_real_complex(operator.P) and not semidefinite:
+        # Taking the real part can lose rank, e.g. `P.H @ 1j @ P` is zero.
+        lo = 0
+    return lo, hi
 
 
 @is_partial_isometry.register(CongruenceLinearOperator)
 def _(operator):
     P = operator.P
-    # This needs `P @ P.H == I`, so not if `P` is tall.
+    # This needs `P @ P.H == I`, so not if `P` is tall, or takes the real part.
     return (
         is_unitary(P)
+        and not _mixes_real_complex(P)
         and P.out_size() <= P.in_size()
         and is_partial_isometry(operator.operator)
     )

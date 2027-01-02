@@ -211,6 +211,28 @@ def test_tall_extremes(dtype):
         assert not lx.is_partial_isometry(operator)
 
 
+def test_real_to_complex(getkey):
+    # As for a real FFT, `P` has full rank over the real numbers although it is wide.
+    matrix = _Make(getkey, jnp.complex128).matrix(2, 4)
+    P = lx.FunctionLinearOperator(
+        lambda x: matrix @ x.astype(matrix.dtype), jax.eval_shape(lambda: jnp.zeros(4))
+    )
+    eye = lx.IdentityLinearOperator(P.out_structure())
+    gram = congruence(eye, P)
+    true_gram = (matrix.conj().T @ matrix).real
+    assert tree_allclose(gram.as_matrix(), true_gram)
+    assert lx.is_positive_semidefinite(gram)
+    assert lx.max_rank(gram) == jnp.linalg.matrix_rank(true_gram) == 4
+    # Taking the real part can lose rank.
+    real_to_complex = lx.IdentityLinearOperator(
+        jax.eval_shape(lambda: jnp.zeros(2)), P.out_structure()
+    )
+    zero = congruence(eye * 1j, real_to_complex)
+    assert tree_allclose(zero.as_matrix(), jnp.zeros((2, 2)))
+    assert lx.min_rank(zero) == 0
+    assert not lx.is_partial_isometry(zero)
+
+
 @pytest.mark.parametrize("fn", (lambda op: op.as_matrix(), lx.diagonal))
 def test_evaluates_P_once(fn, getkey):
     make = _Make(getkey, jnp.float64)
