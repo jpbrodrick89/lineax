@@ -29,10 +29,12 @@ from .._misc import resolve_rcond, strip_weak_dtype, structure_equal
 from .._operator import (
     AbstractLinearOperator,
     IdentityLinearOperator,
+    is_hermitian,
     linearise,
     maps_complex_to_real,
     maps_real_to_complex,
     max_rank,
+    min_rank,
     rank_range,
 )
 from .._operator.base import split_input_help, split_output_help
@@ -257,6 +259,34 @@ def check_rank_compat(solver: "AbstractLinearSolver", operator: AbstractLinearOp
                 "`AutoLinearSolver(well_posed=False)` or `lineax.SVD()`) to handle "
                 "rank-deficient systems via the pseudoinverse."
             )
+
+
+def assumed_rank(solver: "AbstractLinearSolver", operator: AbstractLinearOperator):
+    """The rank that `operator` can be treated as having (at least): the maximum based
+    on its tags and structure if `solver` assumes that operators attain it, and
+    otherwise the minimum that they guarantee.
+    """
+    return max_rank(operator) if solver.assume_full_rank() else min_rank(operator)
+
+
+def adjoint_is_traceable(operator: AbstractLinearOperator) -> bool:
+    """Whether `operator.H.mv` can be traced at all.
+
+    A Hermitian operator is its own adjoint, but otherwise `A^H` transposes `A`, and
+    not every operator can be transposed -- e.g. a `FunctionLinearOperator` whose
+    function has a `lax.while_loop` with a dynamic trip count is linear, and can be
+    applied, differentiated and materialised (which is all a direct or Krylov solver
+    needs), but not transposed. Checked abstractly, so this costs trace time only.
+    """
+    if is_hermitian(operator):
+        return True
+    try:
+        eqx.filter_eval_shape(
+            lambda op, v: op.H.mv(v), operator, operator.out_structure()
+        )
+    except Exception:
+        return False
+    return True
 
 
 def check_real_or_complex(

@@ -415,6 +415,14 @@ def materialise(operator: AbstractLinearOperator) -> AbstractLinearOperator:
     Materialisation sometimes improves compile time or run time. It usually increases
     memory usage.
 
+    In particular, if an operator is known to be diagonal, tridiagonal or circulant,
+    e.g. from its tags, then only its diagonals or first column are computed and stored,
+    using at most three matrix-vector products. This may greatly speed up repeated or
+    batched matrix-vector products, such as `jax.vmap(operator.mv)`, beyond what
+    [`lineax.linearise`][] provides. (The exception is a circulant operator whose
+    function is cheap, such as a shift, as each product with the materialised operator
+    requires an FFT.)
+
     For example:
     ```python
     large_function = ...
@@ -688,16 +696,8 @@ def has_matching_structures(operator) -> bool:
 
 def has_real_dtype(operator) -> bool:
     """Check if all dtypes in an operator's structure are real (not complex)."""
-    leaves = jtu.tree_leaves((operator.in_structure(), operator.out_structure()))
-    dtype = jnp.result_type(*leaves)
-    if jnp.issubdtype(dtype, jnp.complexfloating):
-        return False
-    elif jnp.issubdtype(dtype, jnp.floating):
-        return True
-    else:
-        assert False, (
-            "Only `jnp.floating` and `jnp.complexfloating` dtypes are understood."
-        )
+    structures = (operator.in_structure(), operator.out_structure())
+    return not _any_dtype(structures, jnp.complexfloating)
 
 
 @ft.singledispatch
@@ -726,7 +726,7 @@ def first_column(operator: AbstractLinearOperator) -> Shaped[Array, " size"]:
         )
     # Built in the trace, as in `diagonal_via_mv`: a concrete basis vector would be
     # passed in as a runtime argument rather than generated in place.
-    basis = unravel(jnp.zeros(flat.size, flat.dtype).at[0].set(1))
+    basis = unravel(jnp.zeros(flat.size, flat.dtype).at[:1].set(1))
     return ravel_pytree(operator.mv(basis))[0]
 
 
