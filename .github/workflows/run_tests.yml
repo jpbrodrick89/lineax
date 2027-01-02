@@ -133,8 +133,10 @@ jobs:
           uv lock --resolution ${{ matrix.resolution }}
           uv sync --frozen
 
-      # One `pytest` process per file, matching `python -m tests`, which does this to
-      # avoid out-of-memorying.
+      # One `pytest` session per file, matching `python -m tests`, which does this to
+      # avoid out-of-memorying. Within a file, two `pytest-xdist` workers use the
+      # runner's cores; each is a fresh process, so memory does not build up across
+      # files.
       - name: Test with pytest
         env:
           FILES: ${{ matrix.files }}
@@ -143,7 +145,7 @@ jobs:
           status=0
           for name in $FILES; do
             echo "::group::$name"
-            uv run pytest "tests/$name" --durations=10 || status=1
+            uv run pytest "tests/$name" -n 2 --durations=10 || status=1
             echo "::endgroup::"
           done
           exit $status
