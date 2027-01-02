@@ -905,13 +905,29 @@ def test_hevd_checks_semidefinite(tag, eigvals, match, rank_tags):
     assert jnp.allclose(x, jnp.linalg.pinv(matrix, rtol=1e-5) @ vector)
 
 
-def test_randomised_hevd_checks_semidefinite():
-    # The tag determines which eigenvalue is kept, so this would otherwise be wrong.
-    matrix = jnp.diag(jnp.array([-5.0, 1.0, 0.5]))
-    operator = lx.MatrixLinearOperator(matrix, lx.positive_semidefinite_tag)
-    solver = lx.RandomisedHEVD(target_rank=1, key=jax.random.PRNGKey(0))
-    with pytest.raises(eqx.EquinoxRuntimeError, match="be positive semidefinite"):
-        lx.linear_solve(operator, jnp.ones(3), solver)
+@pytest.mark.parametrize(
+    "tag, sign",
+    (
+        (lx.positive_semidefinite_tag, 1),
+        (lx.negative_semidefinite_tag, -1),
+        (lx.semidefinite_tag, 1),
+        (lx.semidefinite_tag, -1),
+    ),
+)
+def test_target_rank_checks_semidefinite(tag, sign):
+    solver = lx.RandomisedHEVD(target_rank=2, key=jax.random.PRNGKey(0))
+
+    def solve(eigvals):
+        matrix = jnp.diag(sign * jnp.array(eigvals))
+        operator = lx.MatrixLinearOperator(matrix, tag)
+        return lx.linear_solve(operator, jnp.ones(4), solver).value
+
+    # The last value may be due to roundoff error, and is left out, so is harmless.
+    expected = sign * jnp.array([0.1, 0.125, 0.0, 0.0])
+    assert jnp.allclose(solve([10.0, 8.0, 3.0, -1e-3]), expected)
+    # Here it would be left out because of the tag, but is larger than one that is kept.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="semidefinite"):
+        solve([10.0, 3.0, 1.0, -8.0])
 
 
 # ---------------------------------------------------------------------------
@@ -950,6 +966,19 @@ def test_small_rcond_declared_rank(solver_type, tags):
     # Now the roundoff error is above the cutoff.
     with pytest.raises(eqx.EquinoxRuntimeError, match="at most 2"):
         solve(2, eps)
+
+
+@pytest.mark.parametrize("dtype", (jnp.float32, jnp.float64))
+def test_rank_error_suggestions(dtype):
+    matrix = jnp.diag(jnp.array([2.0, 1.0, 0.0], dtype))
+    vector = jnp.ones(3, dtype)
+    suggested_rcond = {jnp.float32: "1.2e-06", jnp.float64: "2.2e-15"}[dtype]
+    for rank in (1, 3):
+        operator = lx.MatrixLinearOperator(matrix, lx.RankTag(rank))
+        with pytest.raises(eqx.EquinoxRuntimeError, match=suggested_rcond) as info:
+            lx.linear_solve(operator, vector, lx.SVD())
+        suggests_float64 = "in `float64`" in str(info.value)
+        assert suggests_float64 == (rank == 3 and dtype == jnp.float32)
 
 
 # ---------------------------------------------------------------------------

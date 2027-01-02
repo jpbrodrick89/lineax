@@ -208,7 +208,7 @@ def check_rank_range(
     # Usually above the roundoff error. The default `rcond` may be far above it.
     small_rcond = f"{10 * jnp.finfo(magnitudes.dtype).eps:.1e}"
     is_float64 = magnitudes.dtype == jnp.float64
-    use_float64 = "" if is_float64 else "use a higher precision (e.g. `float64`), or "
+    use_float64 = "" if is_float64 else "compute the operator in `float64`, or "
     if lo > 0:
         values = eqx.error_if(
             values,
@@ -234,11 +234,12 @@ def check_rank_range(
             f"composition rules) to have rank at most {hi}, but more than {hi} of its "
             "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
-            "incorrect. Remove/loosen the rank tag, or increase `rcond` if the "
-            f"smallest of these are only roundoff error ({small_rcond} is usually "
-            "enough) or if you intend a low-rank approximation (derivatives "
-            "with respect to the operator are then only approximate). Set "
-            "`EQX_ON_ERROR=off` to skip this check.",
+            "incorrect. Remove/loosen the rank tag. Or if the smallest of these are "
+            f"only roundoff error, then increase `rcond`: {small_rcond} is usually "
+            "enough, but more may be needed if the operator was itself computed with "
+            "roundoff error, e.g. as `X.T @ X`. You can also increase it if you intend "
+            "a low-rank approximation, but derivatives with respect to the operator "
+            "are then only approximate. Set `EQX_ON_ERROR=off` to skip this check.",
         )
     return values
 

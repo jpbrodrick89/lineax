@@ -69,16 +69,24 @@ def _retained(state: _HEVDState) -> tuple[Array, Array]:
 
 
 def _check_semidefinite(
-    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array
+    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array, kept_rank: int
 ) -> Array:
     """Returns the eigenvalues `w`, but raises if `operator` is declared to be
-    semidefinite and they are inconsistent with that.
+    semidefinite and they are inconsistent with that. They should be ordered as if it
+    is, with the `kept_rank` largest in magnitude first.
     """
     if not is_semidefinite(operator) or w.size == 0:
         return w
     m = operator.in_size()
     rcond = resolve_rcond(solver.rcond, m, m, w.dtype)
     cutoff = rcond * jnp.max(jnp.abs(w))
+    if kept_rank < max_rank(operator):
+        # A smaller `target_rank` leaves out the others on purpose. So roundoff error in
+        # these is harmless, unless one is larger than those kept: then the order, which
+        # relies on the tag, is wrong.
+        smallest_kept = jnp.min(jnp.abs(w[:kept_rank]))
+        is_kept = jnp.arange(len(w)) < kept_rank
+        cutoff = jnp.where(is_kept, cutoff, jnp.maximum(cutoff, smallest_kept))
     any_negative = jnp.any(w < -cutoff)
     any_positive = jnp.any(w > cutoff)
     if is_positive_semidefinite(operator):
@@ -130,10 +138,9 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         w, v = self._eigh(operator)
         r = self._kept_rank(operator)
         w = check_rank_range(self, operator, w, r)
-        w = _check_semidefinite(self, operator, w)
         if r < len(w):
             # `compute` uses only the first `r`, so put the largest first, as cheaply as
-            # the tags (checked above) allow.
+            # the tags (checked below) allow.
             if is_positive_semidefinite(operator):
                 w, v = w[::-1], v[:, ::-1]
             elif is_negative_semidefinite(operator):
@@ -146,6 +153,7 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             else:
                 order = jnp.argsort(jnp.abs(w))[::-1]
                 w, v = w[order], v[:, order]
+        w = _check_semidefinite(self, operator, w, r)
         ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
         return (w, v), eqxi.Static(ranks), packed_structures
