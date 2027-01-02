@@ -177,6 +177,20 @@ def above_cutoff(magnitudes: Array, cutoff: Array) -> Array:
     return jnp.invert(magnitudes <= cutoff)
 
 
+def small_rcond(dtype) -> str:
+    """An `rcond` to suggest in errors. This is usually above the roundoff error, while
+    the default may be far above it.
+    """
+    return f"{10 * jnp.finfo(dtype).eps:.1e}"
+
+
+def roundoff_advice(dtype) -> str:
+    return (
+        f"A value of {small_rcond(dtype)} is usually enough, but more may be needed if "
+        "the operator was itself computed with roundoff error, e.g. as `X.T @ X`."
+    )
+
+
 def check_rank_range(
     solver: "AbstractHEVD | AbstractSVD | Circulant | Diagonal",
     operator: AbstractLinearOperator,
@@ -205,9 +219,8 @@ def check_rank_range(
         solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
     )
     cutoff = rcond * jnp.max(magnitudes)
-    # Usually above the roundoff error. The default `rcond` may be far above it.
-    small_rcond = f"{10 * jnp.finfo(magnitudes.dtype).eps:.1e}"
-    is_float64 = magnitudes.dtype == jnp.float64
+    dtype = magnitudes.dtype
+    is_float64 = dtype == jnp.float64
     use_float64 = "" if is_float64 else "compute the operator in `float64`, or "
     if lo > 0:
         values = eqx.error_if(
@@ -219,9 +232,9 @@ def check_rank_range(
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond`. If the claim is incorrect, then remove/loosen "
             f"the rank tag. Otherwise, {use_float64}decrease `rcond` if it is more "
-            f"than about {small_rcond}. (With a smaller value than that, singular "
-            "values that should be zero may be treated as nonzero because of roundoff "
-            "error.) "
+            f"than about {small_rcond(dtype)}. (With a smaller value than that, "
+            "singular values that should be zero may be treated as nonzero because of "
+            "roundoff error.) "
             "If the operator is a composition of nonsingular factors that are better "
             "conditioned, then you can also solve with each of these in turn. Set "
             "`EQX_ON_ERROR=off` to skip this check.",
@@ -235,11 +248,9 @@ def check_rank_range(
             "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
             "incorrect. Remove/loosen the rank tag. Or if the smallest of these are "
-            "only roundoff error, then increase `rcond`. A value of "
-            f"{small_rcond} is usually enough, but more may be needed if the operator "
-            "was itself computed with roundoff error, e.g. as `X.T @ X`. You can also "
-            "increase it if you intend a low-rank approximation, but derivatives with "
-            "respect to the operator are then only approximate. Set "
+            f"only roundoff error, then increase `rcond`. {roundoff_advice(dtype)} "
+            "You can also increase it if you intend a low-rank approximation, but "
+            "derivatives with respect to the operator are then only approximate. Set "
             "`EQX_ON_ERROR=off` to skip this check.",
         )
     return values

@@ -952,7 +952,7 @@ def test_small_rcond_declared_rank(solver_type, tags):
 
     def solve(rank, rcond):
         # The second value is below the default cutoff, and the third is roundoff error.
-        matrix = jnp.diag(jnp.array([1.0, 15 * eps, -5 * eps] + [0.0] * 7))
+        matrix = jnp.diag(jnp.array([1.0, 15 * eps, 5 * eps] + [0.0] * 7))
         operator = lx.MatrixLinearOperator(matrix, (*tags, lx.RankTag(rank)))
         return lx.linear_solve(operator, jnp.ones(10), solver_type(rcond=rcond)).value
 
