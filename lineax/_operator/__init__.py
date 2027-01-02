@@ -51,6 +51,7 @@ from .binary import (
     ComposedLinearOperator as ComposedLinearOperator,
     trace as trace,
 )
+from .congruence import CongruenceLinearOperator as CongruenceLinearOperator
 from .core import (
     FunctionLinearOperator as FunctionLinearOperator,
     JacobianLinearOperator as JacobianLinearOperator,
