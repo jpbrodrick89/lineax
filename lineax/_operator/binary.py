@@ -19,7 +19,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from equinox.internal import ω
-from jaxtyping import Array
+from jaxtyping import Array, Scalar
 
 from .._misc import cyclic_reverse, ravel_pytree, structure_equal
 from .base import (
@@ -49,6 +49,7 @@ from .base import (
     materialise,
     min_rank,
     rank_range,
+    split_sum,
     tridiagonal,
 )
 from .core import try_structured_materialise
@@ -106,6 +107,14 @@ def _mv_flat(operator: AbstractLinearOperator, vector: Array) -> Array:
     return ravel_pytree(operator.mv(unravel(vector)))[0]
 
 
+def _mv_cost(operator: AbstractLinearOperator) -> int:
+    """Orders operators by the cost of a matrix-vector product, once materialised."""
+    for cost, check in enumerate((is_diagonal, is_tridiagonal, is_circulant)):
+        if check(operator):
+            return cost
+    return 3
+
+
 class ComposedLinearOperator(AbstractLinearOperator):
     """A linear operator formed by composing (matrix-multiplying) two other linear
     operators together.
@@ -147,8 +156,23 @@ class ComposedLinearOperator(AbstractLinearOperator):
             self.operator2, IdentityLinearOperator
         ) and not maps_complex_to_real(self.operator2):
             return self.operator1.as_matrix()
-        mv_flat = ft.partial(_mv_flat, self.operator1)
-        return jax.vmap(mv_flat, in_axes=1, out_axes=1)(self.operator2.as_matrix())
+        op1, op2 = self.operator1, self.operator2
+        if not maps_complex_to_real(op1):
+            if is_materialised(op1) and _mv_cost(op2) < _mv_cost(op1):
+                # `A @ B = (B^T @ A^T)^T`, so apply `B^T` to each row of `A`. (If `A` is
+                # not materialised, then that would already take as many products.)
+                structured = try_structured_materialise(op2)
+                # This is unchanged for some PyTree structures. Then `B^T` may be slow,
+                # or not exist.
+                if structured is not op2:
+                    mv_flat = ft.partial(_mv_flat, structured.T)
+                    return jax.vmap(mv_flat)(op1.as_matrix())
+            if is_diagonal(op1):
+                # `op1.mv` may be expensive, e.g. if it is a Jacobian. (Not for other
+                # structured operators, which are costlier to extract and apply.)
+                op1 = try_structured_materialise(op1)
+        mv_flat = ft.partial(_mv_flat, op1)
+        return jax.vmap(mv_flat, in_axes=1, out_axes=1)(op2.as_matrix())
 
     def transpose(self):
         return self.operator2.T @ self.operator1.T
@@ -241,17 +265,41 @@ def _(operator):
         diag = diag.at[1:].add(lower1 * upper2)
         diag = diag.at[:-1].add(upper1 * lower2)
         return diag
-    if is_materialised(op1) and is_materialised(op2):
-        # Both operands' entries are already stored, so compute only the diagonal's
+    if is_materialised(op1):
+        # The entries of `op1` are already stored, so compute only the diagonal's
         # `n` row-column dots. `operator.as_matrix()` would instead apply `op1` to
         # every column of `op2.as_matrix()` -- for a matrix-backed `op1` that is a
         # full matmul, computing `n**2` entries to keep `n`.
-        return jnp.einsum("ij,ji->i", op1.as_matrix(), op2.as_matrix())
-    # For a non-materialised operand, `as_matrix` costs one `mv` per column whichever
+        size = min(operator.in_size(), operator.out_size())
+        rows, columns = op1.as_matrix()[:size], op2.as_matrix()[:, :size]
+        return jnp.einsum("ij,ji->i", rows, columns)
+    # For a non-materialised `op1`, `as_matrix` costs one `mv` per column whichever
     # way it is sliced, so `operator.as_matrix()` -- `op1.mv` applied to each column of
     # `op2.as_matrix()` -- is already optimal-order, and applies `op1` the fewest times
     # when the composition is rectangular.
     return jnp.diag(operator.as_matrix())
+
+
+# Defined here as it uses `ComposedLinearOperator`.
+def trace(operator: AbstractLinearOperator) -> Scalar:
+    """Computes the trace of a linear operator.
+
+    This is `jnp.sum(diagonal(operator))`. For a composition `A @ B` with an inner size
+    smaller than its outer size, this uses `B @ A` instead, as that has the same trace.
+    """
+    # Not a singledispatch function: other than the above, any fast paths belong in
+    # `diagonal`. We don't attempt special handling of constant diagonal operators here
+    # and instead defer to XLA to recognise the broadcast followed by a reduction.
+    if isinstance(operator, ComposedLinearOperator):
+        op1, op2 = operator.operator1, operator.operator2
+        if (
+            op1.in_size() < op1.out_size()
+            and structure_equal(op1.out_structure(), op2.in_structure())
+            # The traces may differ if either of these takes the real part.
+            and not (maps_complex_to_real(op1) or maps_complex_to_real(op2))
+        ):
+            operator = op2 @ op1
+    return jnp.sum(diagonal(operator))
 
 
 @is_materialised.register(AddLinearOperator)
@@ -447,6 +495,15 @@ def _(operator):
 
 # Sums of partial isometries are not partial isometries in general (e.g. `I + I`), so
 # `AddLinearOperator` falls through to the default `False`.
+
+
+@split_sum.register(AddLinearOperator)
+def _(operator):
+    return operator.operator1, operator.operator2
+
+
+# `ComposedLinearOperator` is deliberately not registered: splitting `A @ (B + C)` into
+# `A @ B + A @ C` would apply `A` twice.
 
 
 @conj.register(AddLinearOperator)

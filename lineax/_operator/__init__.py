@@ -41,13 +41,15 @@ from .base import (
     matmat as matmat,
     max_rank as max_rank,
     min_rank as min_rank,
+    partition as partition,
     rank_range as rank_range,
-    trace as trace,
+    split_sum as split_sum,
     tridiagonal as tridiagonal,
 )
 from .binary import (
     AddLinearOperator as AddLinearOperator,
     ComposedLinearOperator as ComposedLinearOperator,
+    trace as trace,
 )
 from .core import (
     FunctionLinearOperator as FunctionLinearOperator,
