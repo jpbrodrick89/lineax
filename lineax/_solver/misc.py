@@ -218,9 +218,10 @@ def check_rank_range(
             "its singular values lie above the rcond threshold. Either the rank claim "
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
             "resolved at this `rcond`. If the claim is incorrect, then remove/loosen "
-            f"the rank tag. Otherwise, {use_float64}decrease `rcond` if it is more than "
-            f"about {small_rcond}. (With a smaller value than that, singular values "
-            "that should be zero may be treated as nonzero because of roundoff error.) "
+            f"the rank tag. Otherwise, {use_float64}decrease `rcond` if it is more "
+            f"than about {small_rcond}. (With a smaller value than that, singular "
+            "values that should be zero may be treated as nonzero because of roundoff "
+            "error.) "
             "If the operator is a composition of nonsingular factors that are better "
             "conditioned, then you can also solve with each of these in turn. Set "
             "`EQX_ON_ERROR=off` to skip this check.",
