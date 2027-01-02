@@ -208,18 +208,14 @@ SVD.__init__.__doc__ = """**Arguments**:
     (currently 2) of `eps * max(N, M)`, where `eps` is machine epsilon and `(N, M)` is
     the shape of the operator. (I.e. `N` is the output size and `M` is the input size.)
     This is not small for large operators in single precision (about 0.02 for
-    `N = 100000`), so consider passing a smaller value for those. A negative value is
-    replaced with machine epsilon. If the operator is ill-conditioned but its exact rank
-    is known, then declare that with [`lineax.RankTag`][] and pass machine epsilon
-    (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond this rank is then
-    left out of the solution. (Derivatives with respect to the operator may still be
-    inaccurate.) Only do this if you are certain of the rank, and avoid anything
-    smaller, such as `0`, as this may otherwise use values that are only roundoff error.
-    If `rcond` treats values as zero that are not just roundoff error, then the solution
-    is that of a low-rank approximation of the operator. Derivatives with respect to the
-    operator are then approximate: the gradient with respect to its matrix has a
-    relative error of up to about the ratio of the largest value left out to the
-    smallest one kept, but individual entries can have a larger one.
+    `N = 100000`), so consider using a higher precision for those, or passing a smaller
+    value: `10 * eps` is usually still above the roundoff error. A negative value is
+    replaced with machine epsilon. If `rcond` treats values as zero that are not just
+    roundoff error, then the solution is that of a low-rank approximation of the
+    operator. Derivatives with respect to the operator are then approximate: the
+    gradient with respect to its matrix has a relative error of up to about the ratio of
+    the largest value left out to the smallest one kept, but individual entries can have
+    a larger one.
 """
 
 

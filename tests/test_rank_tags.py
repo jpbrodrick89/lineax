@@ -905,25 +905,13 @@ def test_hevd_checks_semidefinite(tag, eigvals, match, rank_tags):
     assert jnp.allclose(x, jnp.linalg.pinv(matrix, rtol=1e-5) @ vector)
 
 
-def test_hevd_checks_semidefinite_order():
-    # The smallest eigenvalue can't be distinguished from the roundoff error in the one
-    # that should be zero.
-    matrix = jnp.diag(jnp.array([1.0, 1e-20, -1e-18]))
-    vector = jnp.ones(3)
-    psd = lx.positive_semidefinite_tag
-    exact = lx.MatrixLinearOperator(matrix, (psd, lx.RankTag(2)))
-    match = r"first 2 \(its declared rank\) is larger in magnitude"
-    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
-        lx.linear_solve(exact, vector, lx.HEVD(rcond=0.0))
-    indefinite = lx.MatrixLinearOperator(jnp.diag(jnp.array([-5.0, 1.0, 0.5])), psd)
+def test_randomised_hevd_checks_semidefinite():
+    # The tag determines which eigenvalue is kept, so this would otherwise be wrong.
+    matrix = jnp.diag(jnp.array([-5.0, 1.0, 0.5]))
+    operator = lx.MatrixLinearOperator(matrix, lx.positive_semidefinite_tag)
     solver = lx.RandomisedHEVD(target_rank=1, key=jax.random.PRNGKey(0))
-    match = r"first 1 \(`target_rank`\) is larger in magnitude"
-    with pytest.raises(eqx.EquinoxRuntimeError, match=match):
-        lx.linear_solve(indefinite, vector, solver)
-    # As the error suggests.
-    at_most = lx.MatrixLinearOperator(matrix, (psd, lx.MaxRankTag(2)))
-    x = lx.linear_solve(at_most, vector, lx.HEVD(rcond=1e-10)).value
-    assert jnp.allclose(x, jnp.array([1.0, 0.0, 0.0]))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="be positive semidefinite"):
+        lx.linear_solve(operator, jnp.ones(3), solver)
 
 
 # ---------------------------------------------------------------------------
@@ -931,7 +919,6 @@ def test_hevd_checks_semidefinite_order():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("traced", (False, True))
 @pytest.mark.parametrize(
     "solver_type, tags",
     (
@@ -941,43 +928,28 @@ def test_hevd_checks_semidefinite_order():
         (lx.HEVD, (lx.semidefinite_tag,)),
     ),
 )
-def test_small_rcond_declared_rank(solver_type, tags, traced):
+def test_small_rcond_declared_rank(solver_type, tags):
     eps = np.finfo(np.float64).eps
 
-    @eqx.filter_jit
-    def _solve(eigvals, rank, rcond):
-        operator = lx.MatrixLinearOperator(jnp.diag(eigvals), (*tags, lx.RankTag(rank)))
-        return lx.linear_solve(operator, jnp.ones(4), solver_type(rcond=rcond)).value
+    def solve(rank, rcond):
+        # The second value is below the default cutoff, and the third is roundoff error.
+        matrix = jnp.diag(jnp.array([1.0, 15 * eps, -5 * eps] + [0.0] * 7))
+        operator = lx.MatrixLinearOperator(matrix, (*tags, lx.RankTag(rank)))
+        return lx.linear_solve(operator, jnp.ones(10), solver_type(rcond=rcond)).value
 
-    def solve(eigvals, rank, rcond):
-        if traced and rcond is not None:
-            rcond = jnp.asarray(rcond)
-        return _solve(jnp.array(eigvals), rank, rcond)
-
-    # The second value is below the default cutoff, and the third is roundoff error.
-    # This is above `eps`, but is left out because of the declared rank.
-    eigvals = [1.0, 6 * eps, -2 * eps, 0.0]
-    with pytest.raises(eqx.EquinoxRuntimeError, match="at least 2(.|\n)*epsilon"):
-        solve(eigvals, 2, None)
-    expected = jnp.array([1.0, 1 / (6 * eps), 0.0, 0.0])
-    for rcond in (eps, -1.0, 0.0):
-        assert jnp.allclose(solve(eigvals, 2, rcond), expected, rtol=1e-5)
-        # The declared rank is too low.
-        with pytest.raises(eqx.EquinoxRuntimeError, match="at most 2"):
-            solve([3.0, 2.0, 1.0, 0.0], 2, rcond)
-        # The declared rank is too high.
-        with pytest.raises(eqx.EquinoxRuntimeError, match="at least 3"):
-            solve([2.0, 1.0, 0.0, 0.0], 3, rcond)
-    # The second value can't be distinguished from roundoff error.
     with pytest.raises(eqx.EquinoxRuntimeError, match="at least 2"):
-        solve([1.0, 0.1 * eps, 0.0, 0.0], 2, eps)
-
-
-def test_small_rcond_checks_semidefinite():
-    psd = (lx.positive_semidefinite_tag, lx.MaxRankTag(2))
-    operator = lx.MatrixLinearOperator(jnp.diag(jnp.array([-5.0, 0.0, 0.0, 1.0])), psd)
-    with pytest.raises(eqx.EquinoxRuntimeError, match="include negative ones"):
-        lx.linear_solve(operator, jnp.ones(4), lx.HEVD(rcond=0.0))
+        solve(2, None)
+    # As the error suggests.
+    expected = jnp.array([1.0, 1 / (15 * eps)] + [0.0] * 8)
+    assert jnp.allclose(solve(2, 10 * eps), expected, rtol=1e-5)
+    # With a wrong rank.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="at most 1"):
+        solve(1, 10 * eps)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="at least 3"):
+        solve(3, 10 * eps)
+    # Now the roundoff error is above the cutoff.
+    with pytest.raises(eqx.EquinoxRuntimeError, match="at most 2"):
+        solve(2, eps)
 
 
 # ---------------------------------------------------------------------------
@@ -1008,8 +980,7 @@ def _rank_deficient(solver_type, tags=()):
 
 @pytest.mark.parametrize("solver_type", (lx.Diagonal, lx.Circulant))
 def test_diagonal_circulant_small_rcond(solver_type):
-    # These do not truncate, so a value above `rcond` would be used, even if it is below
-    # the default cutoff.
+    # The last value is below the default cutoff, but above this `rcond`.
     if solver_type is lx.Diagonal:
         operator = lx.DiagonalLinearOperator(jnp.array([1.0, 1.0, 1e-15]))
     else:

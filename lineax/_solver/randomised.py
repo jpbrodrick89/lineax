@@ -292,22 +292,18 @@ randomised_init_doc = """**Arguments**:
 
 - `rcond`: the relative cutoff for the pseudoinverse: {values}
     at most `rcond` times the largest are treated as zero. Defaults to a small multiple
-    (currently 2) of `eps * {size}`, where `eps` is machine epsilon and `{shape}` is
-    the shape of the operator. This is not small for large operators in single precision
-    (about 0.02 for `N = 100000`), so consider passing a smaller value for those. On the
-    other hand, pass a larger value if rounding errors in the matrix-vector products are
-    larger than that, e.g. because they subtract large numbers that nearly cancel. A
-    negative value is replaced with machine epsilon. If the operator is ill-conditioned
-    but its exact rank is known, then declare that with [`lineax.RankTag`][] and pass
-    machine epsilon (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond
-    this rank is then left out of the solution. (Derivatives with respect to the
-    operator may still be inaccurate.) Only do this if you are certain of the rank, and
-    avoid anything smaller, such as `0`, as this may otherwise use values that are only
-    roundoff error. If `rcond` treats values as zero that are not just roundoff error,
-    then the solution is that of a low-rank approximation of the operator. Derivatives
-    with respect to the operator are then approximate: the gradient with respect to its
-    matrix has a relative error of up to about the ratio of the largest value left out
-    to the smallest one kept, but individual entries can have a larger one.
+    (currently 2) of `eps * {size}`, where `eps` is machine epsilon and `{shape}` is the
+    shape of the operator. This is not small for large operators in single precision
+    (about 0.02 for `N = 100000`), so consider using a higher precision for those, or
+    passing a smaller value: `10 * eps` is usually still above the roundoff error. On
+    the other hand, pass a larger value if rounding errors in the matrix-vector products
+    are larger than that, e.g. because they subtract large numbers that nearly cancel. A
+    negative value is replaced with machine epsilon. If `rcond` treats values as zero
+    that are not just roundoff error, then the solution is that of a low-rank
+    approximation of the operator. Derivatives with respect to the operator are then
+    approximate: the gradient with respect to its matrix has a relative error of up to
+    about the ratio of the largest value left out to the smallest one kept, but
+    individual entries can have a larger one.
 - `target_rank`: if this is less than the declared rank of the operator (its
     [`lineax.max_rank`][]), then this solves with an approximation of the operator of
     this rank, as described in [`lineax.AbstractSketchingSolver`][]. Then the declared

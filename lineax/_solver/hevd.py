@@ -44,7 +44,6 @@ from .misc import (
     PackedStructures,
     ravel_columns,
     ravel_vector,
-    resolve_discard_rcond,
     unravel_solution,
 )
 from .randomised import AbstractSketchingSolver, orth, randomised_init_doc
@@ -70,63 +69,33 @@ def _retained(state: _HEVDState) -> tuple[Array, Array]:
 
 
 def _check_semidefinite(
-    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array, num_used: int
+    solver: "AbstractHEVD", operator: AbstractLinearOperator, w: Array
 ) -> Array:
     """Returns the eigenvalues `w`, but raises if `operator` is declared to be
-    semidefinite and they are inconsistent with that. `w` should be ordered by magnitude
-    on the assumption that it is, and `compute` uses only the first `num_used`.
+    semidefinite and they are inconsistent with that.
     """
     if not is_semidefinite(operator) or w.size == 0:
         return w
-    name = type(solver).__name__
     m = operator.in_size()
     rcond = resolve_rcond(solver.rcond, m, m, w.dtype)
-    largest = jnp.max(jnp.abs(w))
-    cutoff = rcond * largest
-    unused_cutoff = resolve_discard_rcond(rcond, m, m, w.dtype) * largest
-    used, unused = w[:num_used], w[num_used:]
-    # As for the rank (see `check_rank_range`), those left out must be negligible,
-    # except with a smaller `target_rank`.
-    any_negative = jnp.any(used < -cutoff)
-    any_positive = jnp.any(used > cutoff)
-    if num_used == max_rank(operator):
-        any_negative = any_negative | jnp.any(unused < -unused_cutoff)
-        any_positive = any_positive | jnp.any(unused > unused_cutoff)
+    cutoff = rcond * jnp.max(jnp.abs(w))
+    any_negative = jnp.any(w < -cutoff)
+    any_positive = jnp.any(w > cutoff)
     if is_positive_semidefinite(operator):
         wrong, tag, found = any_negative, "positive semidefinite", "negative ones"
     elif is_negative_semidefinite(operator):
         wrong, tag, found = any_positive, "negative semidefinite", "positive ones"
     else:
         wrong, tag, found = any_negative & any_positive, "semidefinite", "both signs"
-    w = eqx.error_if(
+    return eqx.error_if(
         w,
         wrong,
-        f"lineax.{name}: the operator was declared (by its tags, or by composition "
-        f"rules) to be {tag}, but its eigenvalues above the rcond threshold in "
-        f"magnitude include {found}. Either the tag is incorrect, or these are due to "
-        "roundoff error and should be treated as zero. Remove the tag, increase "
-        "`rcond`, or set `EQX_ON_ERROR=off` to skip this check.",
+        f"lineax.{type(solver).__name__}: the operator was declared (by its tags, or "
+        f"by composition rules) to be {tag}, but its eigenvalues above the rcond "
+        f"threshold in magnitude include {found}. Either the tag is incorrect, or "
+        "these are due to roundoff error and should be treated as zero. Remove the "
+        "tag, increase `rcond`, or set `EQX_ON_ERROR=off` to skip this check.",
     )
-    if 0 < num_used < len(w):
-        # The order relied on the tag, so check that `compute` uses the largest.
-        largest_unused = jnp.max(jnp.abs(unused))
-        smallest_used = jnp.min(jnp.abs(used))
-        used_name = (
-            "`target_rank`" if num_used < max_rank(operator) else "its declared rank"
-        )
-        w = eqx.error_if(
-            w,
-            (largest_unused > smallest_used) & (largest_unused > cutoff),
-            f"lineax.{name}: the operator was declared (by its tags, or by composition "
-            f"rules) to be {tag}, but one of the eigenvalues beyond the first "
-            f"{num_used} ({used_name}) is larger in magnitude than one of those. "
-            "Either a tag is incorrect, or its smallest eigenvalues "
-            "can't be distinguished from roundoff error. In that case use a higher "
-            "precision, or increase `rcond` to treat them as zero (which needs a tag "
-            "that allows a lower rank, such as `lineax.MaxRankTag`, rather than "
-            "`lineax.RankTag`). Set `EQX_ON_ERROR=off` to skip this check.",
-        )
-    return w
 
 
 class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
@@ -161,9 +130,10 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
         w, v = self._eigh(operator)
         r = self._kept_rank(operator)
         w = check_rank_range(self, operator, w, r)
+        w = _check_semidefinite(self, operator, w)
         if r < len(w):
             # `compute` uses only the first `r`, so put the largest first, as cheaply as
-            # the tags (checked below) allow.
+            # the tags (checked above) allow.
             if is_positive_semidefinite(operator):
                 w, v = w[::-1], v[:, ::-1]
             elif is_negative_semidefinite(operator):
@@ -176,7 +146,6 @@ class AbstractHEVD(AbstractDirectLinearSolver[_HEVDState]):
             else:
                 order = jnp.argsort(jnp.abs(w))[::-1]
                 w, v = w[order], v[:, order]
-        w = _check_semidefinite(self, operator, w, r)
         ranks = min(min_rank(operator), r), r
         packed_structures = pack_structures(operator)
         return (w, v), eqxi.Static(ranks), packed_structures
@@ -288,18 +257,14 @@ HEVD.__init__.__doc__ = """**Arguments**:
     most `rcond` times the largest are treated as zero. Defaults to a small multiple
     (currently 2) of `eps * N`, where `eps` is machine epsilon and `(N, N)` is the shape
     of the operator. This is not small for large operators in single precision (about
-    0.02 for `N = 100000`), so consider passing a smaller value for those. A negative
-    value is replaced with machine epsilon. If the operator is ill-conditioned but its
-    exact rank is known, then declare that with [`lineax.RankTag`][] and pass machine
-    epsilon (`jnp.finfo(dtype).eps`), as roundoff error in the values beyond this rank
-    is then left out of the solution. (Derivatives with respect to the operator may
-    still be inaccurate.) Only do this if you are certain of the rank, and avoid
-    anything smaller, such as `0`, as this may otherwise use values that are only
-    roundoff error. If `rcond` treats values as zero that are not just roundoff error,
-    then the solution is that of a low-rank approximation of the operator. Derivatives
-    with respect to the operator are then approximate: the gradient with respect to its
-    matrix has a relative error of up to about the ratio of the largest value left out
-    to the smallest one kept, but individual entries can have a larger one.
+    0.02 for `N = 100000`), so consider using a higher precision for those, or passing a
+    smaller value: `10 * eps` is usually still above the roundoff error. A negative
+    value is replaced with machine epsilon. If `rcond` treats values as zero that are
+    not just roundoff error, then the solution is that of a low-rank approximation of
+    the operator. Derivatives with respect to the operator are then approximate: the
+    gradient with respect to its matrix has a relative error of up to about the ratio of
+    the largest value left out to the smallest one kept, but individual entries can have
+    a larger one.
 """
 
 

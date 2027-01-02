@@ -177,14 +177,6 @@ def above_cutoff(magnitudes: Array, cutoff: Array) -> Array:
     return jnp.invert(magnitudes <= cutoff)
 
 
-def resolve_discard_rcond(rcond, n, m, dtype):
-    """The relative cutoff for values that a solver leaves out, because of a declared
-    rank. These may be roundoff error, however small the `rcond` that decides which
-    values to keep, so this is at least the default.
-    """
-    return jnp.maximum(rcond, resolve_rcond(None, n, m, dtype))
-
-
 def check_rank_range(
     solver: "AbstractHEVD | AbstractSVD | Circulant | Diagonal",
     operator: AbstractLinearOperator,
@@ -200,10 +192,6 @@ def check_rank_range(
     on purpose, so the upper bound is not checked, and a lower bound above it is checked
     only up to it: if the operator has rank at least `lo > kept_rank`, then the
     `kept_rank` values that a sketch keeps all lie above the cutoff (almost surely).
-
-    If `kept_rank` is `None` then `solver` does not truncate, so roundoff error in the
-    values beyond the declared rank is not left out. So these must be below its own
-    cutoff, rather than that of `resolve_discard_rcond`.
     """
     (size,) = values.shape
     lo, hi = rank_range(operator)
@@ -213,8 +201,9 @@ def check_rank_range(
         return values
     name = type(solver).__name__
     magnitudes = jnp.abs(values)
-    n, m, dtype = operator.in_size(), operator.out_size(), magnitudes.dtype
-    rcond = resolve_rcond(solver.rcond, n, m, dtype)
+    rcond = resolve_rcond(
+        solver.rcond, operator.in_size(), operator.out_size(), magnitudes.dtype
+    )
     cutoff = rcond * jnp.max(magnitudes)
     if lo > 0:
         values = eqx.error_if(
@@ -224,28 +213,27 @@ def check_rank_range(
             f"composition rules) to have rank at least {lo}, but fewer than {lo} of "
             "its singular values lie above the rcond threshold. Either the rank claim "
             "is incorrect, or the operator is too ill-conditioned for its rank to be "
-            "resolved at this `rcond` (e.g. a composition of individually "
-            "well-conditioned factors). Remove/loosen the rank tag, decrease `rcond` "
-            "if you are certain of the rank (to no less than machine epsilon, "
-            "`jnp.finfo(dtype).eps`), or set `EQX_ON_ERROR=off` to skip this check.",
+            "resolved at this `rcond`. If the claim is incorrect, then remove/loosen "
+            "the rank tag. Otherwise, use a higher precision (if not already using "
+            "`float64`), or decrease `rcond` (to no less than about "
+            "`10 * jnp.finfo(dtype).eps`, below which roundoff error may be used). If "
+            "the operator is a composition of nonsingular factors that are better "
+            "conditioned, then you can also solve with each of these in turn. Set "
+            "`EQX_ON_ERROR=off` to skip this check.",
         )
     if hi < size:
-        if kept_rank is None:
-            threshold = "rcond threshold"
-        else:
-            threshold = "rcond threshold (or the default one, if that is larger)"
-            rcond = resolve_discard_rcond(rcond, n, m, dtype)
-            cutoff = rcond * jnp.max(magnitudes)
         values = eqx.error_if(
             values,
             jnp.sum(magnitudes > cutoff) > hi,
             f"lineax.{name}: the operator was declared (by its rank tags, or by "
             f"composition rules) to have rank at most {hi}, but more than {hi} of its "
-            f"singular values lie above the {threshold}. Truncating to the declared "
+            "singular values lie above the rcond threshold. Truncating to the declared "
             "rank would change the solution, so the rank claim appears to be "
-            "incorrect. Remove/loosen the rank tag, increase `rcond` if you intend a "
-            "low-rank approximation (derivatives with respect to the operator are then "
-            "only approximate), or set `EQX_ON_ERROR=off` to skip this check.",
+            "incorrect. Remove/loosen the rank tag, or increase `rcond` if the "
+            "smallest of these are only roundoff error (`10 * jnp.finfo(dtype).eps` is "
+            "usually enough) or if you intend a low-rank approximation (derivatives "
+            "with respect to the operator are then only approximate). Set "
+            "`EQX_ON_ERROR=off` to skip this check.",
         )
     return values
 
