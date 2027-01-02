@@ -36,12 +36,14 @@ from ._misc import (
 from ._operator import (
     AbstractLinearOperator,
     FunctionLinearOperator,
+    has_adjoint_pseudoinverse,
     IdentityLinearOperator,
     is_full_rank,
     is_hermitian,
-    is_partial_isometry,
     is_semidefinite,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     max_rank,
     rank_range,
     TaggedLinearOperator,
@@ -114,6 +116,67 @@ def _sum(*args):
     return sum(args)
 
 
+# The JVP and transpose rules pass one of these as `throw`, instead of a bool. Their
+# solves always raise an error if they fail, as there is nowhere to return their
+# `result`, and these describe which solve it was. (The stack trace may not identify it,
+# as JAX may reuse the trace of an earlier solve.) See the maths in `_linear_solve_jvp`.
+_jvp_solve = (
+    "`A^+ v` in the JVP rule, where `v` depends on the tangents of `A` and `b`."
+)
+_jvp_residual_solve = (
+    "`(A^H)^+ w` in the JVP rule, where `w` depends on the residual `b - A x`. This is "
+    "needed as the rows of `A` may be linearly dependent."
+)
+_jvp_gram_solve = (
+    "`(A^H A)^+ w` in the JVP rule, where `w` depends on the residual `b - A x`. This "
+    "is needed as the rows of `A` may be linearly dependent."
+)
+_jvp_null_space_solve = (
+    "`(A^H)^+ x` in the JVP rule. This is needed as the columns of `A` may be linearly "
+    "dependent. (It is in the forward pass, even with reverse-mode autodiff.)"
+)
+_transpose_solve = (
+    "`(A^T)^+ g` in the transpose rule, i.e. the backward pass, where `g` is the "
+    "gradient with respect to `x`."
+)
+# What to describe the transpose of each solve as. (Including of an ordinary solve, for
+# which `throw` is a bool, but excluding higher-order transposes.)
+_transposes = {
+    _jvp_solve: _transpose_solve,
+    **{
+        solve: "the transpose, i.e. in the backward pass, of " + solve
+        for solve in (_jvp_residual_solve, _jvp_gram_solve, _jvp_null_space_solve)
+    },
+}
+
+_derivative_msg = """
+This error occurred when computing the derivative of a linear solve `x = A^+ b`, which
+needs further linear solves. (`A^+` is the pseudoinverse, or the inverse if `A` is
+nonsingular.) The solve that failed was:
+
+{}
+
+Such solves always raise an error if they fail, even if using `throw=False`, as there is
+nowhere to return their `result`. The derivative would be incorrect. See the Lineax FAQ
+for how to investigate this. The error was:
+
+""".lstrip()
+
+# Every message for every solve, starting with ordinary solves. We use a single list,
+# and offset into it, as Equinox caches its tracing of errors by their messages.
+# (Otherwise each solve would increase compile time.)
+_derivative_solves = (*_transposes.keys(), *_transposes.values())
+_results_msgs = RESULTS._index_to_message
+_error_msgs = [
+    *_results_msgs,
+    *(
+        _derivative_msg.format(solve) + msg
+        for solve in _derivative_solves
+        for msg in _results_msgs
+    ),
+]
+
+
 def _linear_solve_impl(_, state, vector, options, solver, throw, *, check_closure):
     out = solver.compute(state, vector, options)
     if check_closure:
@@ -142,9 +205,16 @@ def _linear_solve_impl(_, state, vector, options, solver, throw, *, check_closur
         result,
     )
     if throw:
-        solution, result, stats = result.error_if(
+        # This is `result.error_if`, but with a longer message for derivatives.
+        index = result._value
+        if isinstance(throw, str):
+            offset = 1 + _derivative_solves.index(throw)
+            index = index + offset * len(_results_msgs)
+        solution, result, stats = eqx.branched_error_if(
             (solution, result, stats),
             result != RESULTS.successful,
+            index,
+            _error_msgs,
         )
     return solution, result, stats
 
@@ -284,9 +354,31 @@ def _linear_solve_jvp(primals, tangents):
     jtu.tree_map(_assert_false, (t_state, t_options, t_solver, t_throw))
     del t_state, t_options, t_solver, t_throw
 
-    # Note that we pass throw=True unconditionally to all the tangent solves, as there
-    # is nowhere we can pipe their error to.
-    # This is the primal solve so we can respect the original `throw`.
+    rows, columns = operator.out_size(), operator.in_size()
+    # If the operator is full rank, whether guaranteed by its tags or structure or
+    # assumed by the solver, then the pseudoinverse terms below are exactly zero.
+    # (A solver that handles rank deficiency checks a declared rank in `init`.)
+    full_rank = assumed_full_rank(solver, operator)
+    # These sizes count a complex number once, but it has two real dimensions. So a
+    # square operator from real to complex is really tall, and one from complex to
+    # real is really wide.
+    assume_independent_rows = (
+        full_rank and rows <= columns and not maps_real_to_complex(operator)
+    )
+    assume_independent_columns = (
+        full_rank and columns <= rows and not maps_complex_to_real(operator)
+    )
+    has_t_operator = any(
+        t is not None for t in jtu.tree_leaves(t_operator, is_leaf=_is_none)
+    )
+    if has_t_operator and not (assume_independent_rows and assume_independent_columns):
+        # Optimise for matvecs, as the pseudoinverse terms need several. Otherwise we
+        # only need a single matvec, with the tangent, for which this would be slower.
+        operator, t_operator = eqx.filter_jvp(linearise, (operator,), (t_operator,))
+
+    # This is the primal solve, so we can respect the original `throw`. All of the
+    # solves below throw unconditionally, as a JVP rule can only return the primal and
+    # tangent outputs, so there is nowhere to return the `result` of a tangent solve.
     solution, result, stats = eqxi.filter_primitive_bind(
         linear_solve_p, operator, state, vector, options, solver, throw
     )
@@ -352,20 +444,12 @@ def _linear_solve_jvp(primals, tangents):
         vecs.append(
             jtu.tree_map(eqxi.materialise_zeros, vector, t_vector, is_leaf=_is_none)
         )
-    if any(t is not None for t in jtu.tree_leaves(t_operator, is_leaf=_is_none)):
+    if has_t_operator:
         check_truncated_derivative(solver, operator)
         t_operator = TangentLinearOperator(operator, t_operator)
-        t_operator = linearise(t_operator)  # optimise for matvecs
         # -A'x term
         vec = (-(t_operator.mv(solution) ** ω)).ω
         vecs.append(vec)
-        rows, columns = operator.out_size(), operator.in_size()
-        # If the operator is full rank, whether guaranteed by its tags or structure or
-        # assumed by the solver, then the pseudoinverse terms below are exactly zero.
-        # (A solver that handles rank deficiency checks a declared rank in `init`.)
-        full_rank = assumed_full_rank(solver, operator)
-        assume_independent_rows = full_rank and rows <= columns
-        assume_independent_columns = full_rank and columns <= rows
         if not assume_independent_rows or not assume_independent_columns:
             operator_conj_transpose = operator.H
             t_operator_conj_transpose = t_operator.H
@@ -412,7 +496,7 @@ def _linear_solve_jvp(primals, tangents):
                     tmp,
                     gram_options,
                     gram_solver,
-                    True,
+                    _jvp_gram_solve,
                 )
                 # `(AᴴA)⁺ w` already lives in the input space, so it bypasses the
                 # outer `A⁺`: append directly to the already-solved `sols`.
@@ -425,7 +509,7 @@ def _linear_solve_jvp(primals, tangents):
                     tmp,
                     options_conj_transpose,  # pyright: ignore
                     solver,
-                    True,
+                    _jvp_residual_solve,
                 )
                 vecs.append(tmp)
 
@@ -449,7 +533,7 @@ def _linear_solve_jvp(primals, tangents):
                 x_minus_y0,
                 options_conj_transpose,  # pyright: ignore
                 solver,
-                True,
+                _jvp_null_space_solve,
             )
             tmp2 = t_operator_conj_transpose.mv(tmp1)  # pyright: ignore
             # tmp2 is the y term
@@ -461,7 +545,7 @@ def _linear_solve_jvp(primals, tangents):
     vecs = jtu.tree_map(_sum, *vecs)
     # the A^ term at the very beginning
     sol, _, _ = eqxi.filter_primitive_bind(
-        linear_solve_p, operator, state, vecs, options, solver, True
+        linear_solve_p, operator, state, vecs, options, solver, _jvp_solve
     )
     sols.append(sol)
     t_solution = jtu.tree_map(_sum, *sols)
@@ -493,7 +577,7 @@ def _keep_undefined(v, ct):
 @eqxi.filter_primitive_transpose(materialise_zeros=True)  # pyright: ignore
 def _linear_solve_transpose(inputs, cts_out):
     cts_solution, _, _ = cts_out
-    operator, state, vector, options, solver, _ = inputs
+    operator, state, vector, options, solver, throw = inputs
     jtu.tree_map(
         _assert_defined, (operator, state, options, solver), is_leaf=_is_undefined
     )
@@ -504,6 +588,7 @@ def _linear_solve_transpose(inputs, cts_out):
     )
     operator_transpose = operator.T
     state_transpose, options_transpose = solver.transpose(state, without_y0(options))
+    throw_transpose = _transposes.get(throw, _transpose_solve)
     cts_vector, _, _ = eqxi.filter_primitive_bind(
         linear_solve_p,
         operator_transpose,
@@ -511,7 +596,7 @@ def _linear_solve_transpose(inputs, cts_out):
         cts_solution,
         options_transpose,
         solver,
-        True,  # throw=True unconditionally: nowhere to pipe result to.
+        throw_transpose,
     )
     cts_vector = jtu.tree_map(
         _keep_undefined, vector, cts_vector, is_leaf=_is_undefined
@@ -582,7 +667,7 @@ def partial_isometry_fast_path(
     if isinstance(operator, IdentityLinearOperator):
         return True
     if not (
-        (is_partial_isometry(operator) or is_empty(operator))
+        (has_adjoint_pseudoinverse(operator) or is_empty(operator))
         and adjoint_is_traceable(operator)
     ):
         return False
@@ -706,6 +791,10 @@ def linear_solve(
         If `False` then the returned solution object will have a `result` field
         indicating whether any failures occured. (See [`lineax.Solution`][].)
 
+        This does not apply to derivatives. If a solve that is used to compute a
+        derivative fails, then it always raises an error, as there is nowhere to return
+        its `result`. See the [FAQ](../../faq/#why-do-i-get-an-error-when-differentiating-a-linear-solve-even-with-throwfalse).
+
         Keyword only argument.
 
     **Returns:**
@@ -760,9 +849,8 @@ def invert(
     options: dict[str, Any] | None = None,
     state: PyTree[Any] = sentinel,
     throw: bool = True,
-) -> FunctionLinearOperator:
-    r"""Returns a [`lineax.FunctionLinearOperator`][] representing the
-    (pseudo)inverse of `operator`.
+) -> AbstractLinearOperator:
+    r"""Returns a linear operator representing the (pseudo)inverse of `operator`.
 
     `invert(A).mv(v)` is equivalent to `linear_solve(A, v, solver).value`.
     See [`lineax.linear_solve`][] for details on how the solution is defined
@@ -786,7 +874,8 @@ def invert(
 
     **Returns:**
 
-    A [`lineax.FunctionLinearOperator`][] whose `mv` solves `operator @ x = v`.
+    A linear operator whose `mv` solves `operator @ x = v`. Do not rely on which type of
+    [`lineax.AbstractLinearOperator`][] this is, as that may change in future versions.
     """
     if options is None:
         options = {}

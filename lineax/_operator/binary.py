@@ -13,18 +13,22 @@
 # limitations under the License.
 
 
+import functools as ft
+
 import equinox as eqx
 import jax
-import jax.flatten_util as jfu
 import jax.numpy as jnp
 from equinox.internal import ω
+from jaxtyping import Array, Scalar
 
-from .._misc import cyclic_reverse, structure_equal
+from .._misc import cyclic_reverse, ravel_pytree, structure_equal
 from .base import (
     AbstractLinearOperator,
+    check_has_matrix,
     conj,
     diagonal,
     first_column,
+    has_adjoint_pseudoinverse,
     has_matching_structures,
     has_real_dtype,
     has_unit_diagonal,
@@ -40,9 +44,12 @@ from .base import (
     is_tridiagonal,
     is_upper_triangular,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     materialise,
     min_rank,
     rank_range,
+    split_sum,
     tridiagonal,
 )
 from .core import try_structured_materialise
@@ -75,9 +82,6 @@ class AddLinearOperator(AbstractLinearOperator):
             raise ValueError("Incompatible linear operator structures")
 
     def mv(self, vector):
-        maybe_structured_op = try_structured_materialise(self)
-        if maybe_structured_op is not self:
-            return maybe_structured_op.mv(vector)
         mv1 = self.operator1.mv(vector)
         mv2 = self.operator2.mv(vector)
         return (mv1**ω + mv2**ω).ω
@@ -93,6 +97,36 @@ class AddLinearOperator(AbstractLinearOperator):
 
     def out_structure(self):
         return self.operator1.out_structure()
+
+
+def _mv_flat(operator: AbstractLinearOperator, vector: Array) -> Array:
+    _, unravel = eqx.filter_eval_shape(ravel_pytree, operator.in_structure())
+    return ravel_pytree(operator.mv(unravel(vector)))[0]
+
+
+def _mv_cost(operator: AbstractLinearOperator) -> int:
+    """Orders operators by the cost of a matrix-vector product, once materialised."""
+    for cost, check in enumerate((is_diagonal, is_tridiagonal, is_circulant)):
+        if check(operator):
+            return cost
+    return 3
+
+
+def _skip_identity(
+    operator: "ComposedLinearOperator",
+) -> AbstractLinearOperator | None:
+    """If one operand is an identity, then returns the other. This may have a different
+    structure to the composition, but has the same matrix.
+    """
+    op1, op2 = operator.operator1, operator.operator2
+    # An identity from complex to real takes the real part.
+    if maps_complex_to_real(op1) or maps_complex_to_real(op2):
+        return None
+    if isinstance(op1, IdentityLinearOperator):
+        return op2
+    if isinstance(op2, IdentityLinearOperator):
+        return op1
+    return None
 
 
 class ComposedLinearOperator(AbstractLinearOperator):
@@ -120,25 +154,27 @@ class ComposedLinearOperator(AbstractLinearOperator):
             raise ValueError("Incompatible linear operator structures")
 
     def mv(self, vector):
-        maybe_structured_op = try_structured_materialise(self)
-        if maybe_structured_op is not self:
-            return maybe_structured_op.mv(vector)
         return self.operator1.mv(self.operator2.mv(vector))
 
     def as_matrix(self):
-        if isinstance(self.operator1, IdentityLinearOperator):
-            return self.operator2.as_matrix()
-        if isinstance(self.operator2, IdentityLinearOperator):
-            return self.operator1.as_matrix()
-        _, unravel = eqx.filter_eval_shape(
-            jfu.ravel_pytree, self.operator1.in_structure()
-        )
-
-        def mv_flat(v):
-            out = self.operator1.mv(unravel(v))
-            return jfu.ravel_pytree(out)[0]
-
-        return jax.vmap(mv_flat, in_axes=1, out_axes=1)(self.operator2.as_matrix())
+        check_has_matrix(self)
+        same_matrix = _skip_identity(self)
+        if same_matrix is not None:
+            return same_matrix.as_matrix()
+        op1, op2 = self.operator1, self.operator2
+        check_has_matrix(op2)
+        if not maps_complex_to_real(op1):
+            if is_materialised(op1) and _mv_cost(op2) < _mv_cost(op1):
+                # `A @ B = (B^T @ A^T)^T`, so apply `B^T` to each row of `A`. (If `A` is
+                # not materialised, then that would already take as many products.)
+                mv_flat = ft.partial(_mv_flat, try_structured_materialise(op2).T)
+                return jax.vmap(mv_flat)(op1.as_matrix())
+            if is_diagonal(op1):
+                # `op1.mv` may be expensive, e.g. if it is a Jacobian. (Not for other
+                # structured operators, which are costlier to extract and apply.)
+                op1 = try_structured_materialise(op1)
+        mv_flat = ft.partial(_mv_flat, op1)
+        return jax.vmap(mv_flat, in_axes=1, out_axes=1)(op2.as_matrix())
 
     def transpose(self):
         return self.operator2.T @ self.operator1.T
@@ -201,7 +237,15 @@ def _(operator):
 
 @diagonal.register(ComposedLinearOperator)
 def _(operator):
+    same_matrix = _skip_identity(operator)
+    if same_matrix is not None:
+        return diagonal(same_matrix)
     op1, op2 = operator.operator1, operator.operator2
+    if maps_complex_to_real(op1):
+        # `op1` has no matrix, but the product may have one.
+        if is_diagonal(op1):
+            return _mv_flat(op1, diagonal(op2))
+        return jnp.diag(operator.as_matrix())
     # If either operand is diagonal, or both face the same triangular direction, then
     # `(op1 @ op2)_ii` only ever picks up a single term, `op1_ii * op2_ii`.
     single_term = (
@@ -226,17 +270,41 @@ def _(operator):
         diag = diag.at[1:].add(lower1 * upper2)
         diag = diag.at[:-1].add(upper1 * lower2)
         return diag
-    if is_materialised(op1) and is_materialised(op2):
-        # Both operands' entries are already stored, so compute only the diagonal's
+    if is_materialised(op1):
+        # The entries of `op1` are already stored, so compute only the diagonal's
         # `n` row-column dots. `operator.as_matrix()` would instead apply `op1` to
         # every column of `op2.as_matrix()` -- for a matrix-backed `op1` that is a
         # full matmul, computing `n**2` entries to keep `n`.
-        return jnp.einsum("ij,ji->i", op1.as_matrix(), op2.as_matrix())
-    # For a non-materialised operand, `as_matrix` costs one `mv` per column whichever
+        size = min(operator.in_size(), operator.out_size())
+        rows, columns = op1.as_matrix()[:size], op2.as_matrix()[:, :size]
+        return jnp.einsum("ij,ji->i", rows, columns)
+    # For a non-materialised `op1`, `as_matrix` costs one `mv` per column whichever
     # way it is sliced, so `operator.as_matrix()` -- `op1.mv` applied to each column of
     # `op2.as_matrix()` -- is already optimal-order, and applies `op1` the fewest times
     # when the composition is rectangular.
     return jnp.diag(operator.as_matrix())
+
+
+# Defined here as it uses `ComposedLinearOperator`.
+def trace(operator: AbstractLinearOperator) -> Scalar:
+    """Computes the trace of a linear operator.
+
+    This is `jnp.sum(diagonal(operator))`. For a composition `A @ B` with an inner size
+    smaller than its outer size, this uses `B @ A` instead, as that has the same trace.
+    """
+    # Not a singledispatch function: other than the above, any fast paths belong in
+    # `diagonal`. We don't attempt special handling of constant diagonal operators here
+    # and instead defer to XLA to recognise the broadcast followed by a reduction.
+    if isinstance(operator, ComposedLinearOperator):
+        op1, op2 = operator.operator1, operator.operator2
+        if (
+            op1.in_size() < op1.out_size()
+            and structure_equal(op1.out_structure(), op2.in_structure())
+            # The traces may differ if either of these takes the real part.
+            and not (maps_complex_to_real(op1) or maps_complex_to_real(op2))
+        ):
+            operator = op2 @ op1
+    return jnp.sum(diagonal(operator))
 
 
 @is_materialised.register(AddLinearOperator)
@@ -244,20 +312,29 @@ def _(operator):
     return is_materialised(operator.operator1) and is_materialised(operator.operator2)
 
 
-# `ComposedLinearOperator` falls through to `is_materialised`'s default `False`: its
-# matrix is computed on demand, not stored.
+# The matrix of a composition is usually computed on demand, not stored.
+@is_materialised.register(ComposedLinearOperator)
+def _(operator):
+    same_matrix = _skip_identity(operator)
+    return same_matrix is not None and is_materialised(same_matrix)
 
 
 @tridiagonal.register(ComposedLinearOperator)
 def _(operator):
-    if is_diagonal(operator.operator1) and is_tridiagonal(operator.operator2):
-        d = diagonal(operator.operator1)
-        main, lower, upper = tridiagonal(operator.operator2)
+    same_matrix = _skip_identity(operator)
+    if same_matrix is not None:
+        return tridiagonal(same_matrix)
+    op1, op2 = operator.operator1, operator.operator2
+    # Otherwise `op1` has no matrix of its own, although the product may have one.
+    op1_has_matrix = not maps_complex_to_real(op1)
+    if op1_has_matrix and is_diagonal(op1) and is_tridiagonal(op2):
+        d = diagonal(op1)
+        main, lower, upper = tridiagonal(op2)
         # D @ T scales rows: row i multiplied by d[i]
         return d * main, d[1:] * lower, d[:-1] * upper
-    if is_diagonal(operator.operator2) and is_tridiagonal(operator.operator1):
-        d = diagonal(operator.operator2)
-        main, lower, upper = tridiagonal(operator.operator1)
+    if op1_has_matrix and is_diagonal(op2) and is_tridiagonal(op1):
+        d = diagonal(op2)
+        main, lower, upper = tridiagonal(op1)
         # T @ D scales columns: column j multiplied by d[j]
         return d * main, d[:-1] * lower, d[1:] * upper
     matrix = operator.as_matrix()
@@ -270,13 +347,12 @@ def _(operator):
 
 @first_column.register(ComposedLinearOperator)
 def _(operator):
+    same_matrix = _skip_identity(operator)
+    if same_matrix is not None:
+        return first_column(same_matrix)
+    op1, op2 = operator.operator1, operator.operator2
     # The first column of `A @ B` is `A @ (B e_0)`.
-    _, unravel = eqx.filter_eval_shape(
-        jfu.ravel_pytree, operator.operator1.in_structure()
-    )
-    column = first_column(operator.operator2)
-    out, _ = jfu.ravel_pytree(operator.operator1.mv(unravel(column)))
-    return out
+    return _mv_flat(op1, first_column(op2))
 
 
 for check in (
@@ -404,7 +480,19 @@ def _(operator):
     # Sylvester's rank inequality: `rank(AB) >= rank(A) + rank(B) - k`, where `k` is
     # the inner dimension.
     inner_dim = operator.operator1.in_size()
-    return max(0, lo1 + lo2 - inner_dim), min(hi1, hi2)
+    lo, hi = max(0, lo1 + lo2 - inner_dim), min(hi1, hi2)
+    if maps_real_to_complex(operator.operator2) and maps_complex_to_real(
+        operator.operator1
+    ):
+        # Each complex dimension in between can hold two real ones. For example, if `P`
+        # is a real FFT then `P.H @ P` has full rank, although `P` is wide.
+        hi = min(2 * hi, operator.in_size(), operator.out_size())
+    if maps_complex_to_real(operator.operator2) and maps_real_to_complex(
+        operator.operator1
+    ):
+        # Taking the real part in between loses information.
+        lo = 0
+    return lo, hi
 
 
 # A product of partial isometries need not be one (two orthogonal projectors onto
@@ -415,13 +503,22 @@ def _(operator):
 @is_partial_isometry.register(ComposedLinearOperator)
 def _(operator):
     op1, op2 = operator.operator1, operator.operator2
-    if not (is_partial_isometry(op1) and is_partial_isometry(op2)):
+    if not (has_adjoint_pseudoinverse(op1) and has_adjoint_pseudoinverse(op2)):
         return False
     return min_rank(op1) == op1.in_size() or min_rank(op2) == op2.out_size()
 
 
 # Sums of partial isometries are not partial isometries in general (e.g. `I + I`), so
 # `AddLinearOperator` falls through to the default `False`.
+
+
+@split_sum.register(AddLinearOperator)
+def _(operator):
+    return operator.operator1, operator.operator2
+
+
+# `ComposedLinearOperator` is deliberately not registered: splitting `A @ (B + C)` into
+# `A @ B + A @ C` would apply `A` twice.
 
 
 @conj.register(AddLinearOperator)

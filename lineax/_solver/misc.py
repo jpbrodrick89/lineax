@@ -31,10 +31,13 @@ from .._operator import (
     IdentityLinearOperator,
     is_hermitian,
     linearise,
+    maps_complex_to_real,
+    maps_real_to_complex,
     max_rank,
     min_rank,
     rank_range,
 )
+from .._operator.base import split_input_help, split_output_help
 
 
 if TYPE_CHECKING:
@@ -106,7 +109,8 @@ def ravel_vector(
         raise ValueError("pytree does not match out_structure")
     # not using `ravel_pytree` as that doesn't come with guarantees about order
     leaves = jtu.tree_leaves(pytree)
-    dtype = jnp.result_type(*leaves)
+    with jax.numpy_dtype_promotion("standard"):
+        dtype = jnp.result_type(*leaves)
     return jnp.concatenate([x.astype(dtype).reshape(-1) for x in leaves])
 
 
@@ -283,3 +287,25 @@ def adjoint_is_traceable(operator: AbstractLinearOperator) -> bool:
     except Exception:
         return False
     return True
+
+
+def check_real_or_complex(
+    solver: "AbstractLinearSolver", operator: AbstractLinearOperator
+):
+    """Raises if `operator` has both real and complex inputs or outputs. Called in the
+    `init` of each solver that uses the matrix of the operator: this treats every input
+    as complex, which in general does not give the (least-squares or minimum norm)
+    solution, even after discarding the imaginary parts of the real ones.
+    """
+    split_input = maps_complex_to_real(operator)
+    split_output = maps_real_to_complex(operator)
+    if not split_input and not split_output:
+        return
+    raise ValueError(
+        f"`{type(solver).__name__}` may only be used with operators for which the "
+        "inputs and outputs are either all real or all complex. Instead, use "
+        "`lineax.LSMR`, or solve for the real and imaginary parts with the equivalent "
+        "real operator."
+        + (split_input_help if split_input else "")
+        + (split_output_help if split_output else "")
+    )
