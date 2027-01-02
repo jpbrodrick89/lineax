@@ -210,12 +210,8 @@ SVD.__init__.__doc__ = """**Arguments**:
     This is not small for large operators in single precision (about 0.02 for
     `N = 100000`), so consider using a higher precision for those, or passing a smaller
     value: `10 * eps` is usually still above the roundoff error. A negative value is
-    replaced with machine epsilon. If `rcond` treats values as zero that are not just
-    roundoff error, then the solution is that of a low-rank approximation of the
-    operator. Derivatives with respect to the operator are then approximate: the
-    gradient with respect to its matrix has a relative error of up to about the ratio of
-    the largest value left out to the smallest one kept, but individual entries can have
-    a larger one.
+    replaced with machine epsilon. If this treats values as zero that are not just
+    roundoff error, then derivatives with respect to the operator are only approximate.
 """
 
 
